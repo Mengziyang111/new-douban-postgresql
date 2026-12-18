@@ -67,9 +67,16 @@ def seed(conn):
     return len(movies)
 
 
+def migrate(conn):
+    conn.execute(
+        (ROOT / "migrations/001_review_created_at.sql").read_text(encoding="utf-8-sig")
+    )
+
+
 def init(conn):
     if not conn.execute("SELECT to_regclass('members') AS t").fetchone()["t"]:
         conn.execute((ROOT / "schema.sql").read_text(encoding="utf-8-sig"))
+    migrate(conn)
     return seed(conn)
 
 

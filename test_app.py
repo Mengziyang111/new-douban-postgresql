@@ -52,11 +52,13 @@ def suite(connect):
         return response.get_data(as_text=True)
 
     def stats(label, mean, votes, counts):
-        d = a.get(stats_url).get_json()
+        response = a.get(stats_url)
+        assert response.status_code == 200
+        d = response.get_json()
         check(
             label,
             [
-                round(d["mean"], 4) if d["votes"] else None,
+                round(d["mean"], 4) if d["mean"] is not None else None,
                 d["votes"],
                 [d[f"s{i}"] for i in range(1, 6)],
             ],
@@ -67,6 +69,66 @@ def suite(connect):
     with connect() as c:
         c.execute((db.ROOT / "schema.sql").read_text(encoding="utf-8-sig"))
         db.seed(c)
+        # 模拟已有评价的旧库，验证回填及重复迁移不会重置首发时间。
+        c.execute("ALTER TABLE reviews DROP COLUMN created_at")
+        c.execute(
+            "CREATE INDEX reviews_user_recent ON reviews(user_id,updated_at DESC)"
+        )
+        db.migrate(c)
+        old_times = c.execute(
+            "SELECT id,created_at,updated_at FROM reviews ORDER BY id"
+        ).fetchall()
+        c.execute(
+            "UPDATE reviews SET updated_at=updated_at+interval '1 day' WHERE id=%s",
+            (old_times[0]["id"],),
+        )
+        edited_times = c.execute(
+            "SELECT id,created_at,updated_at FROM reviews ORDER BY id"
+        ).fetchall()
+        # 确认迁移只删除当前 schema 的旧索引，不沿 search_path 影响其他 schema。
+        current_schema = c.execute("SELECT current_schema() AS name").fetchone()["name"]
+        guard_schema = "guard_" + uuid.uuid4().hex
+        c.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(guard_schema)))
+        c.execute(
+            sql.SQL("CREATE TABLE {}.sample (id integer)").format(
+                sql.Identifier(guard_schema)
+            )
+        )
+        c.execute(
+            sql.SQL("CREATE INDEX reviews_user_recent ON {}.sample(id)").format(
+                sql.Identifier(guard_schema)
+            )
+        )
+        c.execute(
+            sql.SQL("SET search_path TO {}, {}, public").format(
+                sql.Identifier(current_schema), sql.Identifier(guard_schema)
+            )
+        )
+        db.migrate(c)
+        migrated_times = c.execute(
+            "SELECT id,created_at,updated_at FROM reviews ORDER BY id"
+        ).fetchall()
+        check(
+            "旧库回填、重复迁移保留首发时间，迁移不影响其他 schema 的同名索引",
+            [
+                all(r["created_at"] == r["updated_at"] for r in old_times),
+                migrated_times == edited_times,
+                c.execute(
+                    "SELECT to_regclass(%s) AS t",
+                    (guard_schema + ".reviews_user_recent",),
+                ).fetchone()["t"]
+                is not None,
+            ],
+            [True, True, True],
+        )
+        c.execute(
+            sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(guard_schema))
+        )
+        c.execute(
+            sql.SQL("SET search_path TO {}, public").format(
+                sql.Identifier(current_schema)
+            )
+        )
         db.init(c)
     check(
         "连续导入两次，查询电影、短评和标签关联数",
@@ -207,6 +269,68 @@ def suite(connect):
     stats("更新后，仍只有三票", 3.3333, 3, [1, 0, 0, 1, 1])
     check("编辑后动态更新", "图书馆" in html(b, "/feed"), True)
     check("榜单次序与独立聚合查询一致", titles("/ranking"), ranked(connect))
+    other = next(m["id"] for m in source if m["id"] != MID)
+    later_review = f"/movie/{other}/review"
+    check(
+        "alice 首次发表另一部电影的评价",
+        post(a, later_review, rating="4", body="较新发表"),
+        303,
+    )
+    later_rid = scalar(
+        "SELECT id FROM reviews WHERE user_id=%s AND movie_id=%s", aid, other
+    )
+    with connect() as c:
+        # 固定两条记录的首发时间，避免机器速度影响排序断言。
+        c.execute(
+            "UPDATE reviews SET created_at='2020-01-01 UTC',updated_at='2020-01-01 UTC' WHERE id=%s",
+            (rid,),
+        )
+        c.execute(
+            "UPDATE reviews SET created_at='2020-01-02 UTC',updated_at='2020-01-02 UTC' WHERE id=%s",
+            (later_rid,),
+        )
+
+    def feed_bodies():
+        return [
+            p.get_text()
+            for p in BeautifulSoup(html(b, "/feed"), "html.parser").select(
+                "article p.text"
+            )
+        ]
+
+    check("动态按首次发表时间排序", feed_bodies(), ["较新发表", "图书馆"])
+    before = read("SELECT created_at,updated_at FROM reviews WHERE id=%s", rid)
+    post(a, review, rating="1", body="旧评价编辑后")
+    after = read("SELECT created_at,updated_at FROM reviews WHERE id=%s", rid)
+    check(
+        "编辑旧评价保留首发时间，只推进更新时间",
+        [
+            after["created_at"] == before["created_at"],
+            after["updated_at"] > before["updated_at"],
+        ],
+        [True, True],
+    )
+    check(
+        "编辑旧评价不顶到动态首位，最新正文可见",
+        feed_bodies(),
+        ["较新发表", "旧评价编辑后"],
+    )
+    published = read("SELECT created_at,updated_at FROM reviews WHERE id=%s", later_rid)
+    check(
+        "编辑后的旧评价更新时间晚于新评价",
+        after["updated_at"] > published["updated_at"],
+        True,
+    )
+    with connect() as c:
+        c.execute(
+            "UPDATE reviews SET created_at='2020-01-01 UTC' WHERE id=%s", (later_rid,)
+        )
+    check(
+        "同一首发时间按评价编号降序稳定排列",
+        feed_bodies(),
+        ["较新发表", "旧评价编辑后"],
+    )
+    post(a, f"/review/{later_rid}/delete")
     post(a, review, rating="1")
     check(
         "只打星，清除旧赞，禁止给空正文点赞",
@@ -282,7 +406,7 @@ def suite(connect):
     )
     with connect() as c:
         c.execute("DELETE FROM reviews WHERE movie_id=%s", (MID,))
-    stats("无票时无均分，各档为零", None, 0, [0] * 5)
+    stats("无票时接口 mean 原值为 null、票数和五档计数全为零", None, 0, [0] * 5)
 
 
 def ranked(connect):
@@ -325,7 +449,7 @@ def main():
             "",
             "在项目目录运行 `python test_app.py --report` 可重建本文件。脚本创建随机 schema，真实执行 schema.sql 并两次导入 JSON。使用 Flask 测试客户端维持两份独立会话，按表格顺序执行，结束后移除该测试 schema。用例源码见 [test_app.py](../test_app.py)。",
             "",
-            "评分结果依次记录均分、人数和从一星到五星的人数数组，均分比较保留四位小数。涉及电影的写操作默认使用 1292052。alice 昵称小雨，bob 昵称小满，测试口令均为 `test-only-2026`。直接 SQL 使用本次运行分配的 ID。",
+            "评分结果依次记录接口均分、人数和从一星到五星的人数数组。有数值时均分比较保留四位小数，JSON null 直接解析为 None，不根据票数替换均分。原第 44 项存在测试盲点，本轮修正并复测。涉及电影的写操作默认使用 1292052。alice 昵称小雨，bob 昵称小满，测试口令均为 `test-only-2026`。直接 SQL 使用本次运行分配的 ID。",
             "",
             "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝。",
             "",

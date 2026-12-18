@@ -2,6 +2,8 @@
 
 [数据库设计与 ER 图](docs/数据库设计.md) · [数据来源](data/来源说明.md) · [测试记录](docs/测试记录.md) · [项目报告及 AI 日志](docs/项目完成报告.md)
 
+最新可提交 PDF 为 [项目完成报告·复核修正版](docs/项目完成报告-复核修正版.pdf)，对应当前代码与 51 项测试结果。[修订与验证说明](docs/修订与验证说明.md)记录本轮修改。原 `docs/项目完成报告.pdf` 是初版历史文件，包含修订前的 44 项结果。
+
 本地课程项目，采用 Python、Flask、Jinja 和 PostgreSQL。浏览、检索、榜单、社区片单及用户主页公开可见。登录后可管理观影状态、星级和短评，给其他人的短评点赞，创建片单，关注用户并查看动态。个人主页的标记和评价也是公开的，请使用演示资料。
 
 ## 从空环境运行
@@ -29,7 +31,8 @@ $env:PGPASSWORD = (Get-Credential -UserName $env:PGUSER -Message '本机 Postgre
 
 - `python db.py --create` 先连接同一实例的 postgres 维护库，在目标库不存在时建库。再自动执行 [schema.sql](schema.sql) 并导入 [清洗数据](data/movies.json)。首次初始化必须使用专用空库。看到导入成功再启动 Web 服务。
 - 已由管理员建好空库时，使用 `python db.py`。也可以设置 DATABASE_URL 指向该库，它优先于 PG 系列参数，此时不要传 --create。请勿提交本机凭据。
-- 手动建表可先执行 `psql -v ON_ERROR_STOP=1 -1 -f schema.sql`，再运行 `python db.py` 导入。已有 members 表时导入器跳过 DDL。重复导入随附数据按电影 ID 和样本序号更新，重建相应标签关联，保留用户记录。脚本不负责删除已从源文件移除的样本或迁移旧表结构。
+- 升级旧版时先停止服务，运行 `python db.py`，再重新启动 `python app.py`。初始化会先执行 [评价首发时间迁移](migrations/001_review_created_at.sql)，再导入样例。迁移可以重复执行，已有评价的首发时间由原更新时间回填，无法恢复旧评价真正的首次发表时间。迁移保留已有内容和更新时间。
+- 手动建表可先执行 `psql -v ON_ERROR_STOP=1 -1 -f schema.sql`，再运行 `python db.py` 导入。已有 members 表时跳过完整建表，但仍执行已提交的迁移。重复导入随附数据按电影 ID 和样本序号更新，重建相应标签关联，保留用户记录。脚本不负责删除已从源文件移除的样本或修复任意缺失表。
 - 正常演示无需联网采集。爬虫、访问失败说明、存档来源、清洗和文本转述方法见 [来源说明](data/来源说明.md)。数据库只记录源站十分制快照，本站均分按已导入的逐票星级与本站用户打分实时计算。样本用户不可登录。
 - 遇到缺少 pg_trgm.control 时安装与服务器主版本匹配的 PostgreSQL contrib 组件。若提示找不到 members，检查是否在同一终端、相同连接设置下成功运行 db.py。
 

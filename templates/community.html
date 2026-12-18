@@ -1,5 +1,5 @@
 {% extends 'base.html' %}{% block content %}
-{% if feed %}<h1>关注动态</h1><p>最近更新的 50 条评价　<a href="/community">发现更多影迷</a></p>{{cards(reviews)}}
+{% if feed %}<h1>关注动态</h1><p>最近发表的 50 条评价　<a href="/community">发现更多影迷</a></p>{{cards(reviews)}}
 {% else %}<div class="columns"><div><h1>大家的片单</h1>
 {% for p in lists %}<article><a href="/lists/{{p.id}}"><b>{{p.name}}</b></a>　<small>{{p.total}} 部 · {{p.nickname}} · {{p.created_at.date()}}</small><p>{{p.description}}</p></article>
 {% else %}<p>还没有人创建片单。</p>{% endfor %}

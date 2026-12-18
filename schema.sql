@@ -46,12 +46,13 @@ CREATE TABLE reviews (
     movie_id bigint NOT NULL REFERENCES movies ON DELETE CASCADE,
     rating smallint CHECK (rating BETWEEN 1 AND 5),
     body varchar(500) CHECK (btrim(body) <> ''),
+    created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, movie_id),
     CHECK (rating IS NOT NULL OR body IS NOT NULL)
 );
 CREATE INDEX reviews_movie_recent ON reviews(movie_id, updated_at DESC);
-CREATE INDEX reviews_user_recent ON reviews(user_id, updated_at DESC);
+CREATE INDEX reviews_user_published ON reviews(user_id, created_at DESC, id DESC);
 CREATE TABLE likes (
     user_id bigint REFERENCES members ON DELETE CASCADE,
     review_id bigint REFERENCES reviews ON DELETE CASCADE,

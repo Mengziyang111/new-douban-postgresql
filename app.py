@@ -179,6 +179,7 @@ SELECT r.*,u.nickname,u.is_seed,m.title,
 FROM reviews r JOIN members u ON u.id=r.user_id JOIN movies m ON m.id=r.movie_id
 """
 RECENT = " ORDER BY r.updated_at DESC,r.id DESC"
+PUBLISHED = " ORDER BY r.created_at DESC,r.id DESC"
 
 
 def playlists(uid):
@@ -317,7 +318,7 @@ def feed():
         REVIEWS
         + """ JOIN follows f ON f.target_id=r.user_id
                               WHERE f.follower_id=%s"""
-        + RECENT
+        + PUBLISHED
         + " LIMIT 50",
         g.uid,
         g.uid,
