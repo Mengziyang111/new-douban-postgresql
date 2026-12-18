@@ -1,0 +1,55 @@
+# 新豆瓣 · 电影评分与兴趣社区
+
+[数据库设计与 ER 图](docs/数据库设计.md) · [数据来源](data/来源说明.md) · [测试记录](docs/测试记录.md) · [项目报告及 AI 日志](docs/项目完成报告.md)
+
+本地课程项目，采用 Python、Flask、Jinja 和 PostgreSQL。浏览、检索、榜单、社区片单及用户主页公开可见。登录后可管理观影状态、星级和短评，给其他人的短评点赞，创建片单，关注用户并查看动态。个人主页的标记和评价也是公开的，请使用演示资料。
+
+## 从空环境运行
+
+需要 Python 3.11 或更高版本、运行中的 PostgreSQL 16 和随 PostgreSQL 提供的 pg_trgm 扩展文件。创建库的角色需要 CREATEDB 权限，在库中需要建表和创建 pg_trgm 的权限。测试还需 CREATE SCHEMA 权限。以下命令在 Windows PowerShell 执行。
+
+```powershell
+git clone https://github.com/Mengziyang111/new-douban-postgresql.git
+Set-Location new-douban-postgresql
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:PGHOST = '127.0.0.1'
+$env:PGPORT = '5432'
+$env:PGUSER = 'postgres'
+$env:PGDATABASE = 'newdouban'
+# 如果本机尚未通过 pgpass 等配置认证，可在当前终端输入口令
+$env:PGPASSWORD = (Get-Credential -UserName $env:PGUSER -Message '本机 PostgreSQL').GetNetworkCredential().Password
+.\.venv\Scripts\python.exe db.py --create
+.\.venv\Scripts\python.exe app.py
+```
+
+已有源码可跳过 clone 并直接进入包含 app.py 的目录。已配置认证可跳过设置 PGPASSWORD。macOS 或 Linux 用 `.venv/bin/python`，变量用 `export` 设置。浏览器访问 [127.0.0.1:5050](http://127.0.0.1:5050/)，按 Ctrl+C 停止。端口冲突时设置 PORT。默认密钥在启动时随机生成，重启后需重新登录，也可自行设置 SECRET_KEY。仅供本机演示。
+
+### 初始化与重复执行
+
+- `python db.py --create` 先连接同一实例的 postgres 维护库，在目标库不存在时建库。再自动执行 [schema.sql](schema.sql) 并导入 [清洗数据](data/movies.json)。首次初始化必须使用专用空库。看到导入成功再启动 Web 服务。
+- 已由管理员建好空库时，使用 `python db.py`。也可以设置 DATABASE_URL 指向该库，它优先于 PG 系列参数，此时不要传 --create。请勿提交本机凭据。
+- 手动建表可先执行 `psql -v ON_ERROR_STOP=1 -1 -f schema.sql`，再运行 `python db.py` 导入。已有 members 表时导入器跳过 DDL。重复导入随附数据按电影 ID 和样本序号更新，重建相应标签关联，保留用户记录。脚本不负责删除已从源文件移除的样本或迁移旧表结构。
+- 正常演示无需联网采集。爬虫、访问失败说明、存档来源、清洗和文本转述方法见 [来源说明](data/来源说明.md)。数据库只记录源站十分制快照，本站均分按已导入的逐票星级与本站用户打分实时计算。样本用户不可登录。
+- 遇到缺少 pg_trgm.control 时安装与服务器主版本匹配的 PostgreSQL contrib 组件。若提示找不到 members，检查是否在同一终端、相同连接设置下成功运行 db.py。
+
+## 五分钟演示
+
+1. 访客搜索“肖申克”，点“犯罪”，打开详情。对照来源评分、本站分布与两条样本短评。
+2. 注册用户 A，用户名使用 3–32 位英文、数字或下划线，密码至少 8 位。登录后标记“看过”，提交 3 星，改为 1 星。榜单和详情同步变化。修改时可以清空星级或正文，两者都不需要时点删除。
+3. 在社区创建片单，选择两部电影并分别填写推荐语。再次选择已有电影可更新推荐语。
+4. 在隐私窗口注册并登录 B。从社区进入 A 主页，查看片单、关注 A、查看关注动态并点赞。切回 A，查看粉丝列表与赞数。
+5. 验证取消赞、取关、移出电影、删除片单和评价。个人主页仍能看到观影标记。
+
+## 自动验证
+
+在项目目录、已配置数据库连接的终端执行 `python test_app.py`，虚拟环境下请使用对应解释器。加 `--report` 可重新生成测试记录。测试会在随机命名的独立 schema 内从头建表、导入两次并验证 HTTP 及 SQL 行为，最后仅移除该 schema。用例针对提交的固定样本。详见 [测试源码](test_app.py)。
+
+## 文件导航
+
+| 路径 | 用途 |
+| --- | --- |
+| app.py、templates/、static/ | 服务端路由、HTML 表单及样式 |
+| schema.sql、db.py | 表、约束、索引、视图及事务导入 |
+| data/ | 采集代码、清洗数据和来源说明 |
+| docs/ | 设计、测试与报告 |

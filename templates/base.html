@@ -1,0 +1,31 @@
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{session.csrf}}">{% endmacro %}
+{% macro cards(rows,detail=false) %}
+{% for r in rows %}<article>
+<div class="row"><a href="/user/{{r.user_id}}">{{r.nickname}}</a>
+{% if not detail %}<a href="/movie/{{r.movie_id}}">《{{r.title}}》</a>{% endif %}
+{% if r.rating %}<strong>{{'★' * r.rating}}</strong>{% endif %}
+<small>{{'样本短评' if r.is_seed else r.updated_at.strftime('%Y-%m-%d %H:%M')}}</small></div>
+{% if r.body %}<p class="text">{{r.body}}</p>
+{% if g.me and g.uid!=r.user_id %}<form method="post" action="/review/{{r.id}}/like">{{csrf()}}
+<button class="soft" name="action" value="{{'remove' if r.liked else 'add'}}">{{'取消有用' if r.liked else '有用'}} · {{r.useful}}</button></form>
+{% else %}<small>有用 · {{r.useful}}</small>{% endif %}{% endif %}
+</article>{% else %}<p class="muted">这里还没有评价。</p>{% endfor %}
+{% endmacro %}
+{% macro create() %}
+<form class="stack" method="post" action="/lists">{{csrf()}}
+<label>片单名称<input name="name" maxlength="80" placeholder="例如　周末放映室" required></label>
+<label>片单简介<textarea name="description" maxlength="500"></textarea></label>
+<button>创建片单</button></form>{% endmacro %}
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}电影{% endblock %} · 新豆瓣</title>
+<link rel="stylesheet" href="/static/site.css"></head>
+<body><header><nav><a class="brand" href="/">新豆瓣</a>
+{% for path,name in [('/','发现'),('/ranking','高分榜'),('/community','社区'),('/feed','关注动态')] %}
+{% if g.me or path!='/feed' %}<a class="{{ 'active' if request.path==path }}" href="{{path}}">{{name}}</a>{% endif %}{% endfor %}
+<span class="spacer"></span>{% if g.me %}<a href="/user/{{g.uid}}">{{g.me.nickname}}</a>
+<form action="/logout" method="post">{{csrf()}}<button class="link">退出</button></form>
+{% else %}<a href="/login">登录</a><a class="btn" href="/register">注册</a>{% endif %}</nav></header>
+<main>{% block content %}{% endblock %}</main>
+<footer>新豆瓣　/　电影兴趣社区　 ·　 本站采用五星制，豆瓣资料分为十分制快照</footer></body></html>
+

@@ -1,0 +1,345 @@
+"""Integration tests against real PostgreSQL. No mocks of SQL or HTTP handlers."""
+
+import json
+import uuid
+from unittest.mock import patch
+
+from bs4 import BeautifulSoup
+from psycopg import IntegrityError, sql
+
+import db
+from app import app
+
+checks = []
+MID = 1292052
+movie = f"/movie/{MID}"
+stats_url = f"/api/movies/{MID}/stats"
+
+
+def check(step, actual, expected):
+    if actual != expected:
+        raise AssertionError(f"{step}: {actual!r} != {expected!r}")
+    checks.append((step, expected, actual))
+    print("PASS", step, actual)
+
+
+def suite(connect):
+    def read(stmt, *params):
+        with connect() as c:
+            return c.execute(stmt, params).fetchone()
+
+    def scalar(stmt, *params):
+        return next(iter(read(stmt, *params).values()))
+
+    def rejected(statement, expected):
+        try:
+            with connect() as c:
+                c.execute(statement)
+        except IntegrityError as exc:
+            check("直接执行 " + statement, exc.sqlstate, expected)
+        else:
+            raise AssertionError(statement)
+
+    def post(client, path, **values):
+        with client.session_transaction() as state:
+            token = state["csrf"]
+        return client.post(path, data=dict(csrf=token, **values)).status_code
+
+    def html(client, path):
+        response = client.get(path)
+        if response.status_code != 200:
+            raise AssertionError((path, response.status_code))
+        return response.get_data(as_text=True)
+
+    def stats(label, mean, votes, counts):
+        d = a.get(stats_url).get_json()
+        check(
+            label,
+            [
+                round(d["mean"], 4) if d["votes"] else None,
+                d["votes"],
+                [d[f"s{i}"] for i in range(1, 6)],
+            ],
+            [mean, votes, counts],
+        )
+
+    source = json.loads((db.ROOT / "data/movies.json").read_text(encoding="utf-8-sig"))
+    with connect() as c:
+        c.execute((db.ROOT / "schema.sql").read_text(encoding="utf-8-sig"))
+        db.seed(c)
+        db.init(c)
+    check(
+        "连续导入两次，查询电影、短评和标签关联数",
+        [
+            scalar(f"SELECT count(*) FROM {table}")
+            for table in ("movies", "reviews", "movie_tags")
+        ],
+        [
+            len(source),
+            sum(len(m["comments"]) for m in source),
+            sum(len(m["tags"]) for m in source),
+        ],
+    )
+    check(
+        "按 1292052 查询片名",
+        scalar("SELECT title FROM movies WHERE id=1292052"),
+        "肖申克的救赎",
+    )
+    doc = (db.ROOT / "docs/数据库设计.md").read_text(encoding="utf-8-sig")
+    with connect() as c:
+        statements = doc.split("```sql")[-1].split("```")[0].split(";")
+        check(
+            "顺序执行设计文档三条核验 SQL，记录行数",
+            [len(c.execute(s).fetchall()) for s in statements if s.strip()],
+            [len(source), 0, 0],
+        )
+
+    a, b = app.test_client(), app.test_client()
+
+    def titles(url):
+        return [
+            e.get_text()
+            for e in BeautifulSoup(html(a, url), "html.parser").select(".tile h2")
+        ]
+
+    check("访客检索 肖申克 + 犯罪", titles("/?q=肖申克&tag=犯罪"), ["肖申克的救赎"])
+    check(
+        "检索 肖申克 + 动画 及字面量 %",
+        titles("/?q=肖申克&tag=动画") + titles("/?q=%25"),
+        [],
+    )
+    check(
+        "按剧情筛选，与 JSON 标签对照",
+        sorted(titles("/?tag=剧情")),
+        sorted(m["title"] for m in source if "剧情" in m["tags"]),
+    )
+    check("访客访问详情并统计样本评价", html(a, movie).count("样本短评"), 2)
+    check(
+        "无令牌及未登录提交",
+        [a.post(movie + "/mark").status_code, post(a, movie + "/mark", status="想看")],
+        [400, 401],
+    )
+    account = {"username": "alice", "password": "test-only-2026", "nickname": "小雨"}
+    html(b, "/register")
+    check(
+        "注册 alice、重复注册、注册 bob",
+        [
+            post(a, "/register", **account),
+            post(b, "/register", **account),
+            post(
+                b,
+                "/register",
+                username="bob",
+                nickname="小满",
+                password=account["password"],
+            ),
+        ],
+        [303, 409, 303],
+    )
+    check(
+        "核对密码哈希与输入不同",
+        scalar("SELECT password_hash FROM members WHERE username='alice'")
+        != account["password"],
+        True,
+    )
+    check(
+        "错误密码、正确登录 alice 和 bob",
+        [
+            post(a, "/login", username="alice", password="wrongpass"),
+            post(a, "/login", **account),
+            post(b, "/login", username="bob", password=account["password"]),
+        ],
+        [401, 303, 303],
+    )
+    aid, bid = [
+        scalar("SELECT id FROM members WHERE username=%s", name)
+        for name in ("alice", "bob")
+    ]
+    ua, ub = f"/user/{aid}", f"/user/{bid}"
+    check(
+        "alice 顺序标记想看、在看、看过",
+        [post(a, movie + "/mark", status=s) for s in ("想看", "在看", "看过")],
+        [303] * 3,
+    )
+    stats("初始均分、人数、1 至 5 星人数", 4.5, 2, [0, 0, 0, 1, 1])
+    review = movie + "/review"
+    check(
+        "拒绝 6 星、小数和空评价",
+        [post(a, review, rating=x) for x in ("6", "1.5", "")],
+        [400] * 3,
+    )
+    check("alice 发表 3 星及短评", post(a, review, rating="3", body="隧道尽头"), 303)
+    stats("新增 3 星后", 4.0, 3, [0, 0, 1, 1, 1])
+    rid = scalar("SELECT id FROM reviews WHERE user_id=%s", aid)
+    like = f"/review/{rid}/like"
+    delete = f"/review/{rid}/delete"
+    check(
+        "bob 关注 alice，重复关注，关注自己",
+        [post(b, path + "/follow", action="add") for path in [ua, ua, ub]],
+        [303, 409, 400],
+    )
+    check(
+        "查询关注、粉丝、动态",
+        ["小雨" in html(b, ub), "小满" in html(a, ua), "隧道尽头" in html(b, "/feed")],
+        [True] * 3,
+    )
+    check(
+        "本人点赞、他人点赞、重复赞",
+        [post(c, like, action="add") for c in (a, b, b)],
+        [400, 303, 409],
+    )
+    check("刷新查看赞数", "取消有用 · 1" in html(b, movie), True)
+    check(
+        "取消赞、重新点赞",
+        [post(b, like, action=x) for x in ("remove", "add")],
+        [303] * 2,
+    )
+    check("拒绝他人删除评价", post(b, delete), 404)
+    rejected(
+        f"INSERT INTO reviews(user_id,movie_id,rating) VALUES ({aid},{MID},4)", "23505"
+    )
+    rejected(f"UPDATE reviews SET rating=0 WHERE id={rid}", "23514")
+    rejected(f"INSERT INTO likes VALUES ({bid},{rid})", "23505")
+    rejected(f"INSERT INTO follows VALUES ({bid},{aid})", "23505")
+    rejected(f"INSERT INTO follows VALUES ({bid},{bid})", "23514")
+    rejected(f"INSERT INTO marks VALUES ({aid},-1,'想看')", "23503")
+    check("alice 改为 1 星并修改文字", post(a, review, rating="1", body="图书馆"), 303)
+    stats("更新后，仍只有三票", 3.3333, 3, [1, 0, 0, 1, 1])
+    check("编辑后动态更新", "图书馆" in html(b, "/feed"), True)
+    check("榜单次序与独立聚合查询一致", titles("/ranking"), ranked(connect))
+    post(a, review, rating="1")
+    check(
+        "只打星，清除旧赞，禁止给空正文点赞",
+        [scalar("SELECT count(*) FROM likes"), post(b, like, action="add")],
+        [0, 400],
+    )
+    post(a, review, body="只写文字")
+    stats("撤回星级但保留文字", 4.5, 2, [0, 0, 0, 1, 1])
+    post(a, review, rating="2", body="告别")
+    post(b, like, action="add")
+    check(
+        "删除评价、级联删赞、保留标记、动态消失",
+        [
+            post(a, delete),
+            scalar("SELECT count(*) FROM likes"),
+            "看过" in html(a, ua),
+            "告别" in html(b, "/feed"),
+        ],
+        [303, 0, True, False],
+    )
+    stats("删除后均分复原", 4.5, 2, [0, 0, 0, 1, 1])
+    check(
+        "取消关注并查询关系表",
+        [
+            post(b, ua + "/follow", action="remove"),
+            scalar("SELECT count(*) FROM follows"),
+        ],
+        [303, 0],
+    )
+    check(
+        "alice 创建周末片单",
+        post(a, "/lists", name="周末", description="两部好片"),
+        303,
+    )
+    pid = scalar("SELECT id FROM playlists")
+    path = f"/lists/{pid}"
+    item = "/lists/items"
+    other = next(m["id"] for m in source if m["id"] != MID)
+    check(
+        "添加两部作品并更新第一部推荐语",
+        [
+            post(a, item, pid=pid, mid=i, note=n)
+            for i, n in [(MID, "好看"), (other, "第二部"), (MID, "关于希望")]
+        ],
+        [303] * 3,
+    )
+    check(
+        "bob 查看社区、片单和推荐语",
+        [
+            "周末" in html(b, "/community"),
+            "关于希望" in html(b, path),
+            scalar("SELECT count(*) FROM playlist_items"),
+        ],
+        [True, True, 2],
+    )
+    check(
+        "bob 越权移除和删除",
+        [post(b, item, pid=pid, mid=MID, action="remove"), post(b, path + "/delete")],
+        [404, 404],
+    )
+    check(
+        "所有者移除作品并删除片单，核验级联",
+        [
+            post(a, item, pid=pid, mid=MID, action="remove"),
+            scalar("SELECT count(*) FROM playlist_items"),
+            post(a, path + "/delete"),
+            scalar("SELECT count(*) FROM playlist_items"),
+        ],
+        [303, 1, 303, 0],
+    )
+    check(
+        "退出后查看动态", [post(a, "/logout"), a.get("/feed").status_code], [303, 401]
+    )
+    with connect() as c:
+        c.execute("DELETE FROM reviews WHERE movie_id=%s", (MID,))
+    stats("无票时无均分，各档为零", None, 0, [0] * 5)
+
+
+def ranked(connect):
+    with connect() as c:
+        rows = c.execute("""SELECT title FROM movies m LEFT JOIN reviews r ON r.movie_id=m.id
+                        GROUP BY m.id ORDER BY avg(r.rating) DESC NULLS LAST,count(r.rating) DESC,m.id""")
+        return [r["title"] for r in rows]
+
+
+def main():
+    name = "test_" + uuid.uuid4().hex
+    real = db.connect
+    with real() as c:
+        c.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
+
+    def isolated():
+        c = real()
+        c.execute(sql.SQL("SET search_path TO {}, public").format(sql.Identifier(name)))
+        c.commit()
+        return c
+
+    app.testing = True
+    try:
+        with patch.object(db, "connect", isolated):
+            suite(isolated)
+    finally:
+        with real() as c:
+            c.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
+    print(len(checks), "PASS")
+    if __import__("sys").argv[1:] == ["--report"]:
+        import platform
+        from datetime import datetime, timezone
+
+        with real() as c:
+            pg = c.execute("SHOW server_version").fetchone()["server_version"]
+        lines = [
+            "# 集成测试记录",
+            "",
+            f"{datetime.now(timezone.utc).date()} · Python {platform.python_version()} · PostgreSQL {pg} · 共 {len(checks)} 项通过。",
+            "",
+            "在项目目录运行 `python test_app.py --report` 可重建本文件。脚本创建随机 schema，真实执行 schema.sql 并两次导入 JSON。使用 Flask 测试客户端维持两份独立会话，按表格顺序执行，结束后移除该测试 schema。用例源码见 [test_app.py](../test_app.py)。",
+            "",
+            "评分结果依次记录均分、人数和从一星到五星的人数数组，均分比较保留四位小数。涉及电影的写操作默认使用 1292052。alice 昵称小雨，bob 昵称小满，测试口令均为 `test-only-2026`。直接 SQL 使用本次运行分配的 ID。",
+            "",
+            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝。",
+            "",
+            "| # | 步骤及输入 | 预期 | 实际 | 结果 |",
+            "|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {i} | {step} | {expected} | {actual} | 通过 |"
+            for i, (step, expected, actual) in enumerate(checks, 1)
+        ]
+        (db.ROOT / "docs/测试记录.md").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+
+
+if __name__ == "__main__":
+    main()

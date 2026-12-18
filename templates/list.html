@@ -1,0 +1,12 @@
+{% extends 'base.html' %}{% block content %}
+<h1>{{p.name}}</h1><p class="text">{{p.description}}</p>
+<a href="/user/{{p.user_id}}">{{p.nickname}}</a>　<small>{{p.created_at.date()}} 创建 · {{items|length}} 部</small>
+<div class="columns"><div>{% for m in items %}<article><a href="/movie/{{m.id}}"><b>{{m.title}}</b></a>　{{m.year}}
+<p>{{m.note}}</p>
+{% if g.uid==p.user_id %}<form method="post" action="/lists/items">{{csrf()}}<input name="pid" type="hidden" value="{{p.id}}">
+<input name="mid" type="hidden" value="{{m.id}}"><button name="action" value="remove" class="soft">移出</button></form>{% endif %}</article>
+{% else %}<p>暂时没有电影</p>{% endfor %}</div>
+{% if g.uid==p.user_id %}<aside><h2>添加电影</h2><form class="stack" method="post" action="/lists/items">{{csrf()}}
+<input name="pid" type="hidden" value="{{p.id}}"><select name="mid" aria-label="电影">{% for m in choices %}<option value="{{m.id}}">{{m.title}}</option>{% endfor %}</select>
+<input name="note" maxlength="300" placeholder="推荐语"><button>加入或更新</button></form>
+<form method="post" action="/lists/{{p.id}}/delete" onsubmit="return confirm('确认删除整个片单？')">{{csrf()}}<button class="danger">删除片单</button></form></aside>{% endif %}</div>{% endblock %}

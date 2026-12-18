@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% block content %}
+<div class="row"><h1>{{user.nickname}}</h1><small>@{{user.username}} · {{user.created_at.date()}} 加入</small>
+{% if g.me and g.uid!=user.id %}<form method="post" action="/user/{{user.id}}/follow">{{csrf()}}
+<button name="action" value="{{'remove' if followed else 'add'}}">{{'取消关注' if followed else '关注'}}</button></form>{% endif %}</div>
+{% for title,rows in [('关注',following),('粉丝',fans)] %}<p>{{title}} {{rows|length}}　
+{% for u in rows %}<a href="/user/{{u.id}}">{{u.nickname}}</a>　{% endfor %}</p>{% endfor %}
+<div class="columns"><div><h2>观影标记</h2>
+{% for m in marks %}<p>{{m.status}}　<a href="/movie/{{m.id}}">{{m.title}}</a></p>{% else %}<small>还没有标记</small>{% endfor %}
+<h2>评分与短评</h2>{{cards(reviews)}}</div>
+<aside><h2>片单</h2>{% for p in lists %}<p><a href="/lists/{{p.id}}">{{p.name}}</a></p>{% else %}<p>暂无片单</p>{% endfor %}
+{% if g.uid==user.id %}{{create()}}{% endif %}</aside></div>{% endblock %}

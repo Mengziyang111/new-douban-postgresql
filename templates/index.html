@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block title %}{{'高分榜' if rank else '发现电影'}}{% endblock %}
+{% block content %}
+<div class="row intro"><h1>{{'高分榜' if rank else '发现电影'}}</h1><small>{{movies|length}} 部{{' · 按本站平均分排序' if rank else ''}}</small>
+<span class="spacer"></span><form class="row search"><input type="search" name="q" value="{{q}}" placeholder="输入电影名称" aria-label="电影名称">
+<input type="hidden" name="tag" value="{{tag}}"><button>搜索</button></form></div>
+<div class="tags"><a class="{{'on' if not tag}}" href="?q={{q|urlencode}}">全部</a>
+{% for t in tags %}<a class="{{'on' if tag==t.name}}" href="?q={{q|urlencode}}&amp;tag={{t.name|urlencode}}">{{t.name}}</a>{% endfor %}</div>
+<div class="grid {{'rank' if rank}}">
+{% for m in movies %}<a href="/movie/{{m.id}}" class="tile">
+<div class="row"><span class="year">{{'%02d'|format(loop.index) if rank else m.year}}</span><span class="spacer"></span>
+<strong>★ {{'%.2f'|format(m.mean) if m.votes else '暂无'}}</strong><small>{{m.votes}} 人</small></div>
+<h2>{{m.title}}</h2><div class="muted">{{m.year|string+' · ' if rank else ''}}{{m.director}}</div>
+<div class="meta">{{m.tags|join('　')}} <span>↗</span></div></a>
+{% else %}<p>没有找到匹配的电影。<a href="{{request.path}}">清除筛选</a></p>{% endfor %}</div>
+{% endblock %}
