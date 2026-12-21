@@ -1,6 +1,7 @@
 """Parse a small fixed selection of archived Douban pages, or fetch allowed public pages."""
 
 import argparse
+import hashlib
 import json
 import re
 import time
@@ -177,7 +178,12 @@ def fetch(url):
     )
     if response.status_code != 200:
         raise RuntimeError(f"{url} HTTP {response.status_code}，已停止")
-    return response.content.decode("utf-8-sig")
+    return response.content
+
+
+def json_bytes(data):
+    """Serialize UTF-8 JSON with LF line endings for reproducible hashes."""
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def main():
@@ -187,24 +193,40 @@ def main():
     mode.add_argument(
         "--live", action="store_true", help="仅在获准时直采，写入单独的待复核文件"
     )
+    cli.add_argument("--output", type=Path, help="指定输出文件，便于独立重放核对")
+    cli.add_argument(
+        "--audit", type=Path, help="同时输出来源哈希、字段完整性和短评选择的审计清单"
+    )
     args = cli.parse_args()
+    path = args.output or HERE / ("movies.fresh.json" if args.live else "movies.json")
+    if args.live and path.resolve() == (HERE / "movies.json").resolve():
+        cli.error("直采结果必须写入单独的待复核文件")
+    if args.audit and args.audit.resolve() == path.resolve():
+        cli.error("输出文件与审计清单不能是同一文件")
     if args.live:
         robots = RobotFileParser()
-        robots.parse(fetch(HOST + "/robots.txt").splitlines())
+        robots.parse(fetch(HOST + "/robots.txt").decode("utf-8-sig").splitlines())
     results = []
+    pages = []
     for index, (number, mid, summary, notes) in enumerate(PAGES):
         name = f"douban-{number}.html"
+        url = f"{HOST}/subject/{mid}/" if args.live else ARCHIVE + name
         if args.html_dir:
-            html = (args.html_dir / name).read_text(encoding="utf-8-sig")
+            raw_html = (args.html_dir / name).read_bytes()
         else:
-            url = f"{HOST}/subject/{mid}/" if args.live else ARCHIVE + name
             if args.live and not robots.can_fetch(AGENT, url):
                 raise RuntimeError("robots.txt 不允许采集，已停止")
             if index or args.live:
                 time.sleep(max(5, robots.crawl_delay(AGENT) or 0) if args.live else 1)
-            html = fetch(url)
-        data = parse(html)
-        if data["id"] != mid or not all(data.values()) or len(data["comments"]) < 2:
+            raw_html = fetch(url)
+        data = parse(raw_html.decode("utf-8-sig"))
+        field_presence = {key: bool(value) for key, value in data.items()}
+        valid_comment_count = len(data["comments"])
+        if (
+            data["id"] != mid
+            or not all(field_presence.values())
+            or valid_comment_count < 2
+        ):
             raise ValueError(f"{number} 资料不完整或 ID 不符")
         if args.live:
             data["comments"] = data["comments"][:2]
@@ -224,10 +246,37 @@ def main():
                 selected.append({"stars": match["stars"], "text": paraphrase})
             data.update(summary=summary, comments=selected)
         results.append(data)
-    path = HERE / ("movies.fresh.json" if args.live else "movies.json")
-    path.write_text(
-        json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+        pages.append(
+            {
+                "source_file": name,
+                "source_url": url,
+                "source_sha256": hashlib.sha256(raw_html).hexdigest(),
+                "source_size_bytes": len(raw_html),
+                "douban_url": data["url"],
+                "source_field_presence": field_presence,
+                "valid_comment_count": valid_comment_count,
+                "selected_comment_count": len(data["comments"]),
+                "selected_stars": [comment["stars"] for comment in data["comments"]],
+            }
+        )
+    output = json_bytes(results)
+    path.write_bytes(output)
+    if args.audit:
+        audit = {
+            "schema_version": 1,
+            "source": "live" if args.live else "archive",
+            "archive_revision": None if args.live else REV,
+            "pages": pages,
+            "output": {
+                "encoding": "UTF-8",
+                "line_endings": "LF",
+                "sha256": hashlib.sha256(output).hexdigest(),
+                "size_bytes": len(output),
+                "movie_count": len(results),
+                "comment_count": sum(len(movie["comments"]) for movie in results),
+            },
+        }
+        args.audit.write_bytes(json_bytes(audit))
     print(len(results), path.name)
 
 

@@ -1,8 +1,8 @@
 # 新豆瓣 · 电影评分与兴趣社区
 
-[数据库设计与 ER 图](docs/数据库设计.md) · [数据来源](data/来源说明.md) · [测试记录](docs/测试记录.md) · [项目报告及 AI 日志](docs/项目完成报告.md)
+[数据库设计与 ER 图](docs/数据库设计.md) · [数据库实测核验](docs/数据库核验.md) · [数据来源及重放](data/来源说明.md) · [测试记录](docs/测试记录.md) · [项目报告及 AI 日志](docs/项目完成报告.md)
 
-最新可提交 PDF 为 [项目完成报告·复核修正版](docs/项目完成报告-复核修正版.pdf)，对应当前代码与 51 项测试结果。[修订与验证说明](docs/修订与验证说明.md)记录本轮修改。原 `docs/项目完成报告.pdf` 是初版历史文件，包含修订前的 44 项结果。
+最新可提交 PDF 为 [项目完成报告·评分优化版](docs/项目完成报告-评分优化版.pdf)，对应当前代码与 66 项测试结果。初版 PDF 和复核修正版 PDF 为历史记录，分别使用旧版 44 项和 51 项检查结果。
 
 本地课程项目，采用 Python、Flask、Jinja 和 PostgreSQL。浏览、检索、榜单、社区片单及用户主页公开可见。登录后可管理观影状态、星级和短评，给其他人的短评点赞，创建片单，关注用户并查看动态。个人主页的标记和评价也是公开的，请使用演示资料。
 
@@ -31,9 +31,9 @@ $env:PGPASSWORD = (Get-Credential -UserName $env:PGUSER -Message '本机 Postgre
 
 - `python db.py --create` 先连接同一实例的 postgres 维护库，在目标库不存在时建库。再自动执行 [schema.sql](schema.sql) 并导入 [清洗数据](data/movies.json)。首次初始化必须使用专用空库。看到导入成功再启动 Web 服务。
 - 已由管理员建好空库时，使用 `python db.py`。也可以设置 DATABASE_URL 指向该库，它优先于 PG 系列参数，此时不要传 --create。请勿提交本机凭据。
-- 升级旧版时先停止服务，运行 `python db.py`，再重新启动 `python app.py`。初始化会先执行 [评价首发时间迁移](migrations/001_review_created_at.sql)，再导入样例。迁移可以重复执行，已有评价的首发时间由原更新时间回填，无法恢复旧评价真正的首次发表时间。迁移保留已有内容和更新时间。
+- 升级旧版时先停止服务，运行 `python db.py`，再重新启动 `python app.py`。初始化会先执行 [评价首发时间迁移](migrations/001_review_created_at.sql)，以及 [数据库完整性迁移](migrations/002_integrity_rules.sql)，再导入样例。迁移可以重复执行，已有评价的首发时间由原更新时间回填，无法恢复旧评价真正的首次发表时间。迁移保留已有合法记录。如果旧库存在非法点赞或不匹配的来源链接，则回滚并提示核对，避免静默丢弃旧数据。
 - 手动建表可先执行 `psql -v ON_ERROR_STOP=1 -1 -f schema.sql`，再运行 `python db.py` 导入。已有 members 表时跳过完整建表，但仍执行已提交的迁移。重复导入随附数据按电影 ID 和样本序号更新，重建相应标签关联，保留用户记录。脚本不负责删除已从源文件移除的样本或修复任意缺失表。
-- 正常演示无需联网采集。爬虫、访问失败说明、存档来源、清洗和文本转述方法见 [来源说明](data/来源说明.md)。数据库只记录源站十分制快照，本站均分按已导入的逐票星级与本站用户打分实时计算。样本用户不可登录。
+- 正常演示无需联网采集。固定 HTML 存档的重放方法和哈希见[采集审计](data/crawl_audit.json)。爬虫、访问失败说明、存档来源、清洗和文本转述方法见 [来源说明](data/来源说明.md)。数据库只记录源站十分制快照，本站均分按已导入的逐票星级与本站用户打分实时计算。样本用户不可登录。
 - 遇到缺少 pg_trgm.control 时安装与服务器主版本匹配的 PostgreSQL contrib 组件。若提示找不到 members，检查是否在同一终端、相同连接设置下成功运行 db.py。
 
 ## 五分钟演示
@@ -46,7 +46,11 @@ $env:PGPASSWORD = (Get-Credential -UserName $env:PGUSER -Message '本机 Postgre
 
 ## 自动验证
 
-在项目目录、已配置数据库连接的终端执行 `python test_app.py`，虚拟环境下请使用对应解释器。加 `--report` 可重新生成测试记录。测试会在随机命名的独立 schema 内从头建表、导入两次并验证 HTTP 及 SQL 行为，最后仅移除该 schema。用例针对提交的固定样本。详见 [测试源码](test_app.py)。
+在项目目录、已配置数据库连接的终端执行 `python test_app.py`，虚拟环境下请使用对应解释器。加 `--report` 可重新生成测试记录。测试会在随机命名的独立 schema 内从头建表、导入两次并验证 HTTP、直接 SQL、事务回滚及两会话锁等待，最后仅移除该 schema。用例针对提交的固定样本。详见 [测试源码](test_app.py)。
+
+在同一连接环境执行 `python verify_design.py --report`，可重建实际约束、索引以及有无索引的执行计划记录。该脚本只在一个隔离事务中添加合成电影进行计划对照，返回时统一回滚。
+
+中文检索索引与数据库 locale 有关，例如隔离 PostgreSQL 16 的 C locale 对“肖申克”未提取三元组，Windows 中文 locale Chinese (Simplified)_China.936 提取了四个。可以执行 `SELECT show_trgm('肖申克');` 和 `EXPLAIN (ANALYZE, BUFFERS)` 核验。查询结果不依赖是否选择索引。
 
 ## 文件导航
 
@@ -56,3 +60,4 @@ $env:PGPASSWORD = (Get-Credential -UserName $env:PGUSER -Message '本机 Postgre
 | schema.sql、db.py | 表、约束、索引、视图及事务导入 |
 | data/ | 采集代码、清洗数据和来源说明 |
 | docs/ | 设计、测试与报告 |
+| verify_design.py | 系统目录与两个索引查询的实际执行计划核验 |

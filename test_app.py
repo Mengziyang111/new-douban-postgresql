@@ -2,10 +2,12 @@
 
 import json
 import uuid
+from copy import deepcopy
+from decimal import Decimal
 from unittest.mock import patch
 
 from bs4 import BeautifulSoup
-from psycopg import IntegrityError, sql
+from psycopg import IntegrityError, errors, sql
 
 import db
 from app import app
@@ -40,6 +42,15 @@ def suite(connect):
         else:
             raise AssertionError(statement)
 
+    def lock_blocked(statement, *params):
+        try:
+            with connect() as c:
+                c.execute("SET LOCAL lock_timeout='300ms'")
+                c.execute(statement, params)
+        except errors.LockNotAvailable as exc:
+            return exc.sqlstate
+        raise AssertionError("expected concurrent row lock")
+
     def post(client, path, **values):
         with client.session_transaction() as state:
             token = state["csrf"]
@@ -71,10 +82,22 @@ def suite(connect):
         db.seed(c)
         # 模拟已有评价的旧库，验证回填及重复迁移不会重置首发时间。
         c.execute("ALTER TABLE reviews DROP COLUMN created_at")
+        c.execute("DROP TRIGGER likes_validate ON likes")
+        c.execute("DROP TRIGGER reviews_prune_likes ON reviews")
+        c.execute("ALTER TABLE movies DROP CONSTRAINT movies_source_id_match")
         c.execute(
             "CREATE INDEX reviews_user_recent ON reviews(user_id,updated_at DESC)"
         )
         db.migrate(c)
+        check(
+            "旧库升级补齐两个触发器与来源 URL 约束",
+            c.execute("""SELECT
+                  (SELECT count(*) FROM pg_trigger WHERE tgrelid IN ('likes'::regclass,'reviews'::regclass)
+                   AND NOT tgisinternal AND tgname IN ('likes_validate','reviews_prune_likes')) AS triggers,
+                  EXISTS(SELECT FROM pg_constraint WHERE conrelid='movies'::regclass AND
+                         conname='movies_source_id_match') AS url_constraint""").fetchone(),
+            {"triggers": 2, "url_constraint": True},
+        )
         old_times = c.execute(
             "SELECT id,created_at,updated_at FROM reviews ORDER BY id"
         ).fetchall()
@@ -147,6 +170,78 @@ def suite(connect):
         scalar("SELECT title FROM movies WHERE id=1292052"),
         "肖申克的救赎",
     )
+    with connect() as c:
+        for m in source:
+            actual = c.execute(
+                """SELECT title,year,director,summary,source_score,source_url
+                FROM movies WHERE id=%s""",
+                (m["id"],),
+            ).fetchone()
+            assert list(actual.values()) == [
+                m["title"],
+                m["year"],
+                m["director"],
+                m["summary"],
+                Decimal(str(m["score"])),
+                m["url"],
+            ]
+            tags = c.execute(
+                """SELECT t.name FROM tags t JOIN movie_tags mt ON mt.tag_id=t.id
+                WHERE mt.movie_id=%s ORDER BY t.name""",
+                (m["id"],),
+            ).fetchall()
+            assert {row["name"] for row in tags} == set(m["tags"])
+            for number, comment in enumerate(m["comments"], 1):
+                row = c.execute(
+                    """SELECT rating,body FROM reviews r JOIN members u ON u.id=r.user_id
+                   WHERE r.movie_id=%s AND u.username=%s AND u.is_seed""",
+                    (m["id"], f"seed_{m['id']}_{number}"),
+                ).fetchone()
+                assert row == {
+                    "rating": comment["stars"],
+                    "body": comment["text"].strip(),
+                }
+        check("12 部影片全部字段、标签和 24 条匿名样本逐条与 JSON 一致", True, True)
+    saved_titles = {m["id"]: m["title"] for m in source}
+    bad = deepcopy(source)
+    bad[0]["title"] = "不得写入"
+    bad[-1]["url"] = "https://movie.douban.com/subject/1/"
+    with connect() as c:
+        try:
+            db.seed(c, bad)
+        except ValueError:
+            unchanged = {
+                r["id"]: r["title"]
+                for r in c.execute("SELECT id,title FROM movies").fetchall()
+            }
+            check(
+                "导入前校验 ID 与 URL，整批数据不写入", unchanged == saved_titles, True
+            )
+        else:
+            raise AssertionError("invalid import accepted")
+    rejected(
+        "UPDATE movies SET source_url='https://movie.douban.com/subject/1/' WHERE id=1292052",
+        "23514",
+    )
+    bad = deepcopy(source)
+    bad[0]["title"] = "事务内暂存的首片"
+    bad[-1]["title"] = "导入故障"
+    with connect() as c:
+        c.execute("ALTER TABLE movies ADD CHECK (title <> '导入故障')")
+    try:
+        with connect() as c:
+            db.seed(c, bad)
+    except IntegrityError as exc:
+        check(
+            "最后一部电影触发约束，先前已执行的记录整体回滚",
+            [
+                exc.sqlstate,
+                scalar("SELECT title FROM movies WHERE id=%s", bad[0]["id"]),
+            ],
+            ["23514", saved_titles[bad[0]["id"]]],
+        )
+    else:
+        raise AssertionError("expected a failed import")
     doc = (db.ROOT / "docs/数据库设计.md").read_text(encoding="utf-8-sig")
     with connect() as c:
         statements = doc.split("```sql")[-1].split("```")[0].split(";")
@@ -169,6 +264,11 @@ def suite(connect):
         "检索 肖申克 + 动画 及字面量 %",
         titles("/?q=肖申克&tag=动画") + titles("/?q=%25"),
         [],
+    )
+    check(
+        "拒绝含 NUL 的检索参数",
+        [a.get("/?q=%00").status_code, a.get("/?tag=%00").status_code],
+        [400, 400],
     )
     check(
         "按剧情筛选，与 JSON 标签对照",
@@ -250,7 +350,35 @@ def suite(connect):
         [post(c, like, action="add") for c in (a, b, b)],
         [400, 303, 409],
     )
+    rejected(f"INSERT INTO likes VALUES ({aid},{rid})", "23514")
+    rejected(f"INSERT INTO likes VALUES ({bid},-1)", "23503")
+    check(
+        "未知点赞和关注指令不改变关系",
+        [
+            post(b, like, action="unknown"),
+            post(b, ua + "/follow", action="other"),
+            scalar("SELECT count(*) FROM likes"),
+            scalar("SELECT count(*) FROM follows"),
+        ],
+        [400, 400, 1, 1],
+    )
     check("刷新查看赞数", "取消有用 · 1" in html(b, movie), True)
+    before_seed = read("SELECT * FROM reviews WHERE id=%s", rid)
+    with connect() as c:
+        db.init(c)
+    check(
+        "重复导入保留普通用户评价、点赞及观看状态",
+        [
+            read("SELECT * FROM reviews WHERE id=%s", rid) == before_seed,
+            scalar(
+                "SELECT count(*) FROM likes WHERE user_id=%s AND review_id=%s", bid, rid
+            ),
+            scalar(
+                "SELECT status FROM marks WHERE user_id=%s AND movie_id=%s", aid, MID
+            ),
+        ],
+        [True, 1, "看过"],
+    )
     check(
         "取消赞、重新点赞",
         [post(b, like, action=x) for x in ("remove", "add")],
@@ -331,6 +459,35 @@ def suite(connect):
         ["较新发表", "旧评价编辑后"],
     )
     post(a, f"/review/{later_rid}/delete")
+    with connect() as c:
+        cid = c.execute(
+            "INSERT INTO members(username,nickname,password_hash) VALUES ('carol','第三位测试用户','test-only-hash') RETURNING id"
+        ).fetchone()["id"]
+    with connect() as c:
+        c.execute("UPDATE reviews SET body=NULL WHERE id=%s", (rid,))
+        check(
+            "会话一清空正文未提交，会话二尝试点赞须等待",
+            lock_blocked("INSERT INTO likes VALUES (%s,%s)", cid, rid),
+            "55P03",
+        )
+    check(
+        "直接 SQL 清空短评，触发器删赞且保留 1 星",
+        [
+            scalar("SELECT count(*) FROM likes"),
+            scalar("SELECT rating FROM reviews WHERE id=%s", rid),
+        ],
+        [0, 1],
+    )
+    rejected(f"INSERT INTO likes VALUES ({bid},{rid})", "23514")
+    with connect() as c:
+        c.execute("UPDATE reviews SET body='恢复文字' WHERE id=%s", (rid,))
+    with connect() as c:
+        c.execute("INSERT INTO likes VALUES (%s,%s)", (bid, rid))
+        check(
+            "会话一添加点赞未提交，会话二尝试清空正文须等待",
+            lock_blocked("UPDATE reviews SET body=NULL WHERE id=%s", rid),
+            "55P03",
+        )
     post(a, review, rating="1")
     check(
         "只打星，清除旧赞，禁止给空正文点赞",
@@ -392,6 +549,18 @@ def suite(connect):
         [404, 404],
     )
     check(
+        "未知片单操作指令不会修改已有推荐语",
+        [
+            post(a, item, pid=pid, mid=MID, action="other", note="不得写入"),
+            scalar(
+                "SELECT note FROM playlist_items WHERE playlist_id=%s AND movie_id=%s",
+                pid,
+                MID,
+            ),
+        ],
+        [400, "关于希望"],
+    )
+    check(
         "所有者移除作品并删除片单，核验级联",
         [
             post(a, item, pid=pid, mid=MID, action="remove"),
@@ -447,11 +616,11 @@ def main():
             "",
             f"{datetime.now(timezone.utc).date()} · Python {platform.python_version()} · PostgreSQL {pg} · 共 {len(checks)} 项通过。",
             "",
-            "在项目目录运行 `python test_app.py --report` 可重建本文件。脚本创建随机 schema，真实执行 schema.sql 并两次导入 JSON。使用 Flask 测试客户端维持两份独立会话，按表格顺序执行，结束后移除该测试 schema。用例源码见 [test_app.py](../test_app.py)。",
+            "在项目目录运行 `python test_app.py --report` 可重建本文件。脚本创建随机 schema，真实执行 schema.sql，先连续导入两次，产生普通用户记录后再导入。使用 Flask 测试客户端维持两份独立会话，按表格顺序执行，结束后移除该测试 schema。用例源码见 [test_app.py](../test_app.py)。",
             "",
             "评分结果依次记录接口均分、人数和从一星到五星的人数数组。有数值时均分比较保留四位小数，JSON null 直接解析为 None，不根据票数替换均分。原第 44 项存在测试盲点，本轮修正并复测。涉及电影的写操作默认使用 1292052。alice 昵称小雨，bob 昵称小满，测试口令均为 `test-only-2026`。直接 SQL 使用本次运行分配的 ID。",
             "",
-            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝。",
+            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝，55P03 表示第二会话达到锁等待超时。本次新增两种交错写入、整批导入预校验和事务回滚测试。",
             "",
             "| # | 步骤及输入 | 预期 | 实际 | 结果 |",
             "|---|---|---|---|---|",

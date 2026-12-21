@@ -48,6 +48,13 @@ def field(key, limit, optional=False):
     return value
 
 
+def action(default=None):
+    value = request.form.get("action", default)
+    if value not in ("add", "remove"):
+        abort(400, "不支持的操作类型")
+    return value
+
+
 @app.before_request
 def prepare():
     if request.endpoint == "static":
@@ -150,6 +157,8 @@ FROM movies m JOIN movie_stats s ON s.movie_id=m.id
 def home():
     keyword = request.args.get("q", "").strip()[:200]
     tag = request.args.get("tag", "").strip()[:40]
+    if "\0" in keyword or "\0" in tag:
+        abort(400, "搜索条件包含无效字符")
     rank = request.path == "/ranking"
     pattern = "%" + re.sub(r"([!%_])", r"!\1", keyword) + "%"
     order = "s.mean DESC NULLS LAST,s.votes DESC,m.id" if rank else "year DESC,m.id"
@@ -234,17 +243,16 @@ def review(mid):
     body = field("body", 500, True)
     if (rating and rating not in "12345") or not (body or rating):
         abort(400, "请选择 1 至 5 星或输入短评")
-    row = one(
+    query(
         """INSERT INTO reviews(user_id,movie_id,rating,body) VALUES (%s,%s,%s,%s)
                  ON CONFLICT(user_id,movie_id) DO UPDATE
-                 SET rating=excluded.rating,body=excluded.body,updated_at=now() RETURNING id""",
+                 SET rating=excluded.rating,body=excluded.body,updated_at=now()""",
         g.uid,
         mid,
         int(rating) if rating else None,
         body or None,
     )
-    if not body:
-        query("DELETE FROM likes WHERE review_id=%s", row["id"])
+    # 清空正文触发数据库 reviews_prune_likes，在同一事务移除获赞记录。
     return done("movie", mid=mid)
 
 
@@ -258,10 +266,11 @@ def delete_review(rid):
 
 @app.post("/review/<int:rid>/like")
 def like(rid):
+    operation = action()
     row = required("SELECT * FROM reviews WHERE id=%s FOR UPDATE", rid)
     if row["user_id"] == g.uid or not row["body"]:
         abort(400, "只能给他人的文字短评点赞")
-    if field("action", 6) == "remove":
+    if operation == "remove":
         query("DELETE FROM likes WHERE review_id=%s AND user_id=%s", rid, g.uid)
     else:
         query("INSERT INTO likes VALUES (%s,%s)", g.uid, rid)
@@ -303,7 +312,7 @@ def profile(uid):
 
 @app.post("/user/<int:uid>/follow")
 def follow(uid):
-    if field("action", 6) == "remove":
+    if action() == "remove":
         query("DELETE FROM follows WHERE follower_id=%s AND target_id=%s", g.uid, uid)
     else:
         query("INSERT INTO follows VALUES (%s,%s)", g.uid, uid)
@@ -373,13 +382,14 @@ def delete_list(pid):
 
 @app.post("/lists/items")
 def edit_item():
+    operation = action(default="add")
     pid, mid = field("pid", 18), field("mid", 18)
     if not (pid.isdecimal() and mid.isdecimal() and pid.isascii() and mid.isascii()):
         abort(400, "编号无效")
     required(
         "SELECT id FROM playlists WHERE id=%s AND user_id=%s FOR UPDATE", pid, g.uid
     )
-    if request.form.get("action") == "remove":
+    if operation == "remove":
         query(
             "DELETE FROM playlist_items WHERE playlist_id=%s AND movie_id=%s", pid, mid
         )

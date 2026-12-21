@@ -19,7 +19,9 @@ CREATE TABLE movies (
     director text NOT NULL CHECK (btrim(director) <> ''),
     summary text NOT NULL CHECK (btrim(summary) <> ''),
     source_score numeric(3,1) NOT NULL CHECK (source_score BETWEEN 0 AND 10),
-    source_url text NOT NULL UNIQUE CHECK (source_url LIKE 'https://movie.douban.com/subject/%')
+    source_url text NOT NULL UNIQUE
+        CONSTRAINT movies_source_id_match
+        CHECK (source_url = 'https://movie.douban.com/subject/' || id::text || '/')
 );
 CREATE INDEX movies_title_trgm ON movies USING gin (title gin_trgm_ops);
 CREATE TABLE tags (
@@ -59,6 +61,44 @@ CREATE TABLE likes (
     PRIMARY KEY (user_id, review_id)
 );
 CREATE INDEX likes_review ON likes(review_id);
+
+-- 同一评价行锁协调点赞与清空正文。跨表约束不能用普通 CHECK 表达。
+CREATE OR REPLACE FUNCTION validate_like() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    author_id bigint;
+    comment_body text;
+BEGIN
+    EXECUTE format('SELECT user_id, body FROM %I.reviews WHERE id = $1 FOR UPDATE',
+                   TG_TABLE_SCHEMA)
+        INTO author_id, comment_body USING NEW.review_id;
+    IF author_id IS NULL THEN
+        RAISE EXCEPTION '被点赞评价不存在或尚未可见' USING ERRCODE = '23503';
+    END IF;
+    IF author_id = NEW.user_id OR comment_body IS NULL THEN
+        RAISE EXCEPTION '点赞仅适用于其他用户的文字短评' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER likes_validate
+    BEFORE INSERT OR UPDATE OF user_id, review_id ON likes
+    FOR EACH ROW EXECUTE FUNCTION validate_like();
+
+CREATE OR REPLACE FUNCTION remove_invalid_likes() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE format('DELETE FROM %I.likes WHERE review_id = $1 AND ($2 OR user_id = $3)',
+                   TG_TABLE_SCHEMA)
+        USING NEW.id, NEW.body IS NULL, NEW.user_id;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER reviews_prune_likes
+    AFTER UPDATE OF body, user_id ON reviews
+    FOR EACH ROW
+    WHEN (OLD.body IS DISTINCT FROM NEW.body OR OLD.user_id IS DISTINCT FROM NEW.user_id)
+    EXECUTE FUNCTION remove_invalid_likes();
 CREATE TABLE follows (
     follower_id bigint REFERENCES members ON DELETE CASCADE,
     target_id bigint REFERENCES members ON DELETE CASCADE,
