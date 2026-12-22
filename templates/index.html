@@ -9,7 +9,7 @@
 <div class="grid {{'rank' if rank}}">
 {% for m in movies %}<a href="/movie/{{m.id}}" class="tile">
 <div class="row"><span class="year">{{'%02d'|format(loop.index) if rank else m.year}}</span><span class="spacer"></span>
-<strong>★ {{'%.2f'|format(m.mean) if m.votes else '暂无'}}</strong><small>{{m.votes}} 人</small></div>
+<strong>★ {{m.display_mean if m.votes else '暂无'}}</strong><small>{{m.votes}} 人</small></div>
 <h2>{{m.title}}</h2><div class="muted">{{m.year|string+' · ' if rank else ''}}{{m.director}}</div>
 <div class="meta">{{m.tags|join('　')}} <span>↗</span></div></a>
 {% else %}<p>没有找到匹配的电影。<a href="{{request.path}}">清除筛选</a></p>{% endfor %}</div>

@@ -9,3 +9,4 @@ __pycache__/
 data/raw/
 .ruff_cache/
 data/movies.fresh.json
+data/top250.fresh.json

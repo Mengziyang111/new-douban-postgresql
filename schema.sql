@@ -1,23 +1,30 @@
 -- PostgreSQL 16. 在空 schema 中执行，调用方控制事务。
 CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 
+-- 对齐 Python str.strip 的空白字符，避免 C 和中文 locale 的分类差异。
+CREATE OR REPLACE FUNCTION has_text(value text) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+RETURN btrim(value,
+    U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') <> '';
+
 CREATE TABLE members (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     username varchar(32) NOT NULL UNIQUE CHECK (username ~ '^[a-z0-9_]{3,32}$'),
-    nickname varchar(40) NOT NULL CHECK (btrim(nickname) <> ''),
+    nickname varchar(40) NOT NULL CONSTRAINT members_nickname_text CHECK (has_text(nickname)),
     password_hash text,
     is_seed boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT members_seed_prefix CHECK (is_seed OR left(username, 5) <> 'seed_'),
     CHECK ((is_seed AND password_hash IS NULL) OR
            (NOT is_seed AND password_hash IS NOT NULL AND password_hash <> ''))
 );
 
 CREATE TABLE movies (
     id bigint PRIMARY KEY CHECK (id > 0),
-    title varchar(200) NOT NULL CHECK (btrim(title) <> ''),
+    title varchar(200) NOT NULL CONSTRAINT movies_title_text CHECK (has_text(title)),
     year smallint NOT NULL CHECK (year BETWEEN 1888 AND 2100),
-    director text NOT NULL CHECK (btrim(director) <> ''),
-    summary text NOT NULL CHECK (btrim(summary) <> ''),
+    director text NOT NULL CONSTRAINT movies_director_text CHECK (has_text(director)),
+    summary text NOT NULL CONSTRAINT movies_summary_text CHECK (has_text(summary)),
     source_score numeric(3,1) NOT NULL CHECK (source_score BETWEEN 0 AND 10),
     source_url text NOT NULL UNIQUE
         CONSTRAINT movies_source_id_match
@@ -26,7 +33,7 @@ CREATE TABLE movies (
 CREATE INDEX movies_title_trgm ON movies USING gin (title gin_trgm_ops);
 CREATE TABLE tags (
     id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name varchar(40) NOT NULL UNIQUE CHECK (btrim(name) <> '')
+    name varchar(40) NOT NULL UNIQUE CONSTRAINT tags_name_text CHECK (has_text(name))
 );
 CREATE TABLE movie_tags (
     movie_id bigint REFERENCES movies ON DELETE CASCADE,
@@ -47,7 +54,7 @@ CREATE TABLE reviews (
     user_id bigint NOT NULL REFERENCES members ON DELETE CASCADE,
     movie_id bigint NOT NULL REFERENCES movies ON DELETE CASCADE,
     rating smallint CHECK (rating BETWEEN 1 AND 5),
-    body varchar(500) CHECK (btrim(body) <> ''),
+    body varchar(500) CONSTRAINT reviews_body_text CHECK (has_text(body)),
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, movie_id),
@@ -109,7 +116,7 @@ CREATE INDEX follows_reverse ON follows(target_id, follower_id);
 CREATE TABLE playlists (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id bigint NOT NULL REFERENCES members ON DELETE CASCADE,
-    name varchar(80) NOT NULL CHECK (btrim(name) <> ''),
+    name varchar(80) NOT NULL CONSTRAINT playlists_name_text CHECK (has_text(name)),
     description varchar(500) NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id, name)

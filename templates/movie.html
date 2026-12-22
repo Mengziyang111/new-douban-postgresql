@@ -1,14 +1,11 @@
 {% extends 'base.html' %}
 {% block title %}{{m.title}}{% endblock %}
 {% block content %}
-<div class="columns">
+<div class="columns movie-layout">
 <div><h1>{{m.title}} <small>{{m.year}}</small></h1>
 <p>导演　{{m.director}}</p><div class="tags">{% for t in m.tags %}<a href="/?tag={{t|urlencode}}">{{t}}</a>{% endfor %}</div>
 <p>{{m.summary}}</p><a href="{{m.source_url}}" rel="noreferrer">豆瓣资料 ↗　{{m.source_score}} / 10</a></div>
-<section><small>本站评分　·　含样本星级</small><h2><strong>★ {{'%.2f'|format(m.mean) if m.votes else '暂无'}}</strong> <small>{{m.votes}} 人评分</small></h2>
-{% for n in range(5,0,-1) %}{% set count=m['s'~n] %}
-<div class="row bar">{{n}} 星 <progress value="{{count}}" max="{{m.votes or 1}}"></progress> {{count}} 人</div>{% endfor %}</section></div>
-<div class="columns"><div><h2>评分与短评 <small>{{reviews|length}} 条</small></h2>
+<div class="review-list"><h2>评分与短评 <small>{{reviews|length}} 条</small></h2>
 {% if g.me %}<section>
 <form method="post" action="/movie/{{m.id}}/review" class="stack">{{csrf()}}
 <label>我的评分<select name="rating"><option value="">不评分</option>{% for n in range(5,0,-1) %}<option value="{{n}}" {{'selected' if mine.rating==n}}>{{n}} 星</option>{% endfor %}</select></label>
@@ -17,11 +14,25 @@
 {% if mine %}<form method="post" action="/review/{{mine.id}}/delete">{{csrf()}}<button class="danger">删除我的评价</button></form>{% endif %}</section>
 {% else %}<p><a href="/login">登录</a> 后可以标记、评分和点赞。</p>{% endif %}
 {{cards(reviews,true)}}</div>
-{% if g.me %}<aside><h2>观影记录</h2><section>
+<aside>
+<section class="distribution"><small>本站评分　·　含样本星级</small><h2><strong>★ {{m.display_mean if m.votes else '暂无'}}</strong> <small>{{m.votes}} 人评分</small></h2>
+{% for n in range(5,0,-1) %}{% set count=m['s'~n] %}
+<div class="row bar">{{n}} 星 <progress aria-label="{{n}} 星人数" value="{{count}}" max="{{m.votes or 1}}"></progress> {{count}} 人</div>{% endfor %}
+<details class="calculation">
+<summary>均分怎么算？</summary>
+{% if m.votes %}
+<p>{% for n in range(5,0,-1) if m['s'~n] %}{{' + ' if not loop.first}}{{n}} 星 × {{m['s'~n]}} 人{% endfor %}，共 {{m.s1+2*m.s2+3*m.s3+4*m.s4+5*m.s5}} 星。</p>
+<p>除以 {{m.votes}} 位评分者，均分 {{m.display_mean}} 星。</p>
+{% else %}<p>还没有人打星，暂时没有均分。</p>{% endif %}
+<p>每人只算最近一次评分。只写文字的短评和豆瓣十分制参考分都不计入。</p>
+<a href="{{url_for('stats',mid=m.id)}}">查看统计数据（JSON）</a>
+</details></section>
+{% if g.me %}<div><h2>观影记录</h2><section>
 <form class="row" method="post" action="/movie/{{m.id}}/mark">{{csrf()}}
 {% for s in ['想看','在看','看过'] %}<button name="status" value="{{s}}" class="{{'soft' if mark.status!=s}}">{{s}}</button>{% endfor %}
 {% if mark %}<button class="link" name="status" value="">取消</button>{% endif %}</form></section>
 <h2>加入片单</h2>{% if lists %}<form class="stack" action="/lists/items" method="post">{{csrf()}}
 <input type="hidden" name="mid" value="{{m.id}}"><select aria-label="片单" name="pid">{% for p in lists %}<option value="{{p.id}}">{{p.name}}</option>{% endfor %}</select>
-<input name="note" maxlength="300" placeholder="推荐语"><button>加入或更新</button></form>{% else %}{{create()}}{% endif %}</aside>{% endif %}</div>
+<input name="note" maxlength="300" placeholder="推荐语"><button>加入或更新</button></form>{% else %}{{create()}}{% endif %}</div>{% endif %}
+</aside></div>
 {% endblock %}

@@ -1,10 +1,11 @@
-"""Parse a small fixed selection of archived Douban pages, or fetch allowed public pages."""
+"""采集豆瓣公开榜单，按条目 ID 与固定版详情存档合并。"""
 
 import argparse
 import hashlib
 import json
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.robotparser import RobotFileParser
 
@@ -13,6 +14,7 @@ from bs4 import BeautifulSoup
 
 HERE = Path(__file__).resolve().parent
 HOST = "https://movie.douban.com"
+TOP_URL = HOST + "/top250"
 REV = "37e3f3501659e7447a080443029d67aa6e9414e9"
 ARCHIVE = f"https://raw.githubusercontent.com/LesslsMore/top250/{REV}/douban/"
 AGENT = "NewDoubanCourseBot/1.0"
@@ -186,10 +188,79 @@ def json_bytes(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+def collect_top(html_file=None):
+    """一次请求获得榜单，保留本项目的元数据与原始响应指纹。"""
+    if html_file:
+        raw = html_file.read_bytes()
+        captured = datetime.fromtimestamp(html_file.stat().st_mtime, timezone.utc)
+    else:
+        robots = RobotFileParser()
+        robots.parse(fetch(HOST + "/robots.txt").decode("utf-8-sig").splitlines())
+        if not robots.can_fetch(AGENT, TOP_URL):
+            raise RuntimeError("robots.txt 不允许采集榜单，已停止")
+        time.sleep(max(5, robots.crawl_delay(AGENT) or 0))
+        raw = fetch(TOP_URL)
+        captured = datetime.now(timezone.utc)
+    rows = BeautifulSoup(raw.decode("utf-8-sig"), "html.parser").select(
+        "ol.grid_view .item"
+    )
+    wanted = {mid for _, mid, _, _ in PAGES}
+    selected = []
+    for row in rows:
+        url = row.select_one(".hd a")["href"]
+        match = re.fullmatch(re.escape(HOST) + r"/subject/(\d+)/", url)
+        if not match or int(match[1]) not in wanted:
+            continue
+        mid = int(match[1])
+        release = list(row.select_one(".bd p").stripped_strings)[-1]
+        year, _, genres = release.split("/")
+        selected.append(
+            {
+                "id": mid,
+                "url": url,
+                "title": clean(row.select_one(".title").get_text()),
+                "year": int(year.strip()),
+                "tags": list(dict.fromkeys(genres.split())),
+                "score": float(row.select_one(".rating_num").get_text()),
+            }
+        )
+    if len(selected) != len(wanted) or {m["id"] for m in selected} != wanted:
+        raise ValueError("榜单未完整覆盖选片或出现重复条目，请检查页面和选片")
+    return {
+        "source_url": TOP_URL,
+        "captured_utc": captured.isoformat(timespec="seconds"),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "source_size_bytes": len(raw),
+        "listed_count": len(rows),
+        "movies": selected,
+    }
+
+
+def merge_top(data, listing):
+    mid = data["id"]
+    if any(data[key] != listing[key] for key in ("id", "url", "title", "year")):
+        raise ValueError(f"{mid} 榜单与详情身份不一致")
+    if set(data["tags"]) != set(listing["tags"]):
+        raise ValueError(f"{mid} 类型变化，需先核对")
+    if not 0 < listing["score"] <= 10:
+        raise ValueError(f"{mid} 豆瓣评分无效")
+    for key in ("title", "year", "tags", "score", "url"):
+        data[key] = listing[key]
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--html-dir", type=Path, help="存放 douban-N.html 的本地存档目录")
+    mode.add_argument(
+        "--fetch-top", action="store_true", help="直采豆瓣榜单首页，单独保存快照"
+    )
+    mode.add_argument(
+        "--top-html", type=Path, help="从保存的榜单原始响应提取快照，时间取文件修改时间"
+    )
+    cli.add_argument(
+        "--snapshot", type=Path, default=HERE / "top250.json", help="用于合并的榜单快照"
+    )
     mode.add_argument(
         "--live", action="store_true", help="仅在获准时直采，写入单独的待复核文件"
     )
@@ -198,14 +269,51 @@ def main():
         "--audit", type=Path, help="同时输出来源哈希、字段完整性和短评选择的审计清单"
     )
     args = cli.parse_args()
+    movies_path = (HERE / "movies.json").resolve()
+    snapshot_paths = {(HERE / "top250.json").resolve(), args.snapshot.resolve()}
+    audit_path = (HERE / "crawl_audit.json").resolve()
+    if args.fetch_top or args.top_html:
+        if args.audit:
+            cli.error("榜单快照已包含请求指纹，无需另设 --audit")
+        target = args.output or HERE / "top250.fresh.json"
+        if target.resolve() in snapshot_paths | {movies_path, audit_path} or (
+            args.top_html and target.resolve() == args.top_html.resolve()
+        ):
+            cli.error("请选择独立文件保存待复核的榜单快照")
+        snapshot = collect_top(args.top_html)
+        target.write_bytes(json_bytes(snapshot))
+        print(
+            snapshot["listed_count"],
+            "条中选取",
+            len(snapshot["movies"]),
+            "部，已写入",
+            target,
+        )
+        return
     path = args.output or HERE / ("movies.fresh.json" if args.live else "movies.json")
-    if args.live and path.resolve() == (HERE / "movies.json").resolve():
+    if path.resolve() in snapshot_paths | {audit_path}:
+        cli.error("请勿覆盖榜单快照或审计清单")
+    if args.live and path.resolve() == movies_path:
         cli.error("直采结果必须写入单独的待复核文件")
-    if args.audit and args.audit.resolve() == path.resolve():
-        cli.error("输出文件与审计清单不能是同一文件")
+    if args.audit and args.audit.resolve() in snapshot_paths | {
+        path.resolve(),
+        movies_path,
+    }:
+        cli.error("清单路径与数据文件冲突")
+    if args.live and args.audit and args.audit.resolve() == audit_path:
+        cli.error("直采结果须另存清单")
     if args.live:
         robots = RobotFileParser()
         robots.parse(fetch(HOST + "/robots.txt").decode("utf-8-sig").splitlines())
+    else:
+        snapshot = json.loads(args.snapshot.read_text(encoding="utf-8-sig"))
+        listing = {m["id"]: m for m in snapshot["movies"]}
+        if (
+            snapshot["source_url"] != TOP_URL
+            or len(listing) != len(snapshot["movies"])
+            or set(listing) != {mid for _, mid, _, _ in PAGES}
+        ):
+            raise ValueError("榜单快照来源、选片或唯一性校验失败")
     results = []
     pages = []
     for index, (number, mid, summary, notes) in enumerate(PAGES):
@@ -228,9 +336,11 @@ def main():
             or valid_comment_count < 2
         ):
             raise ValueError(f"{number} 资料不完整或 ID 不符")
+        detail_score = data["score"]
         if args.live:
             data["comments"] = data["comments"][:2]
         else:
+            merge_top(data, listing[mid])
             selected = []
             for stars, prefix, paraphrase in notes:
                 match = next(
@@ -253,6 +363,8 @@ def main():
                 "source_sha256": hashlib.sha256(raw_html).hexdigest(),
                 "source_size_bytes": len(raw_html),
                 "douban_url": data["url"],
+                "detail_score": detail_score,
+                "import_score": data["score"],
                 "source_field_presence": field_presence,
                 "valid_comment_count": valid_comment_count,
                 "selected_comment_count": len(data["comments"]),
@@ -263,8 +375,11 @@ def main():
     path.write_bytes(output)
     if args.audit:
         audit = {
-            "schema_version": 1,
-            "source": "live" if args.live else "archive",
+            "schema_version": 2,
+            "source": "live" if args.live else "douban_top250_and_archived_details",
+            "listing_sha256": None
+            if args.live
+            else hashlib.sha256(json_bytes(snapshot)).hexdigest(),
             "archive_revision": None if args.live else REV,
             "pages": pages,
             "output": {

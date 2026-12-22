@@ -1,0 +1,150 @@
+{
+  "source_url": "https://movie.douban.com/top250",
+  "captured_utc": "2026-12-22T12:19:36+00:00",
+  "source_sha256": "02c2084d1c77552e12d76f8a2f9cbd43f7bcbb5ed9176d79244af6501dda4236",
+  "source_size_bytes": 64468,
+  "listed_count": 25,
+  "movies": [
+    {
+      "id": 1292052,
+      "url": "https://movie.douban.com/subject/1292052/",
+      "title": "肖申克的救赎",
+      "year": 1994,
+      "tags": [
+        "犯罪",
+        "剧情"
+      ],
+      "score": 9.7
+    },
+    {
+      "id": 1291546,
+      "url": "https://movie.douban.com/subject/1291546/",
+      "title": "霸王别姬",
+      "year": 1993,
+      "tags": [
+        "剧情",
+        "爱情",
+        "同性"
+      ],
+      "score": 9.6
+    },
+    {
+      "id": 1292722,
+      "url": "https://movie.douban.com/subject/1292722/",
+      "title": "泰坦尼克号",
+      "year": 1997,
+      "tags": [
+        "剧情",
+        "爱情",
+        "灾难"
+      ],
+      "score": 9.5
+    },
+    {
+      "id": 1292720,
+      "url": "https://movie.douban.com/subject/1292720/",
+      "title": "阿甘正传",
+      "year": 1994,
+      "tags": [
+        "剧情",
+        "爱情"
+      ],
+      "score": 9.5
+    },
+    {
+      "id": 1291561,
+      "url": "https://movie.douban.com/subject/1291561/",
+      "title": "千与千寻",
+      "year": 2001,
+      "tags": [
+        "剧情",
+        "动画",
+        "奇幻"
+      ],
+      "score": 9.4
+    },
+    {
+      "id": 1889243,
+      "url": "https://movie.douban.com/subject/1889243/",
+      "title": "星际穿越",
+      "year": 2014,
+      "tags": [
+        "剧情",
+        "科幻",
+        "冒险"
+      ],
+      "score": 9.4
+    },
+    {
+      "id": 3541415,
+      "url": "https://movie.douban.com/subject/3541415/",
+      "title": "盗梦空间",
+      "year": 2010,
+      "tags": [
+        "剧情",
+        "科幻",
+        "悬疑",
+        "冒险"
+      ],
+      "score": 9.4
+    },
+    {
+      "id": 1292064,
+      "url": "https://movie.douban.com/subject/1292064/",
+      "title": "楚门的世界",
+      "year": 1998,
+      "tags": [
+        "剧情",
+        "科幻"
+      ],
+      "score": 9.4
+    },
+    {
+      "id": 1292001,
+      "url": "https://movie.douban.com/subject/1292001/",
+      "title": "海上钢琴师",
+      "year": 1998,
+      "tags": [
+        "剧情",
+        "音乐"
+      ],
+      "score": 9.3
+    },
+    {
+      "id": 25662329,
+      "url": "https://movie.douban.com/subject/25662329/",
+      "title": "疯狂动物城",
+      "year": 2016,
+      "tags": [
+        "喜剧",
+        "动画",
+        "冒险"
+      ],
+      "score": 9.3
+    },
+    {
+      "id": 2131459,
+      "url": "https://movie.douban.com/subject/2131459/",
+      "title": "机器人总动员",
+      "year": 2008,
+      "tags": [
+        "科幻",
+        "动画",
+        "冒险"
+      ],
+      "score": 9.3
+    },
+    {
+      "id": 1307914,
+      "url": "https://movie.douban.com/subject/1307914/",
+      "title": "无间道",
+      "year": 2002,
+      "tags": [
+        "剧情",
+        "犯罪",
+        "惊悚"
+      ],
+      "score": 9.3
+    }
+  ]
+}

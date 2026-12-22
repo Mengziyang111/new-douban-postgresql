@@ -55,10 +55,19 @@ def action(default=None):
     return value
 
 
+def positive_id(key):
+    value = field(key, 19)
+    if not re.fullmatch("[0-9]+", value) or not 0 < int(value) < 2**63:
+        abort(400, "编号无效")
+    return int(value)
+
+
 @app.before_request
 def prepare():
     if request.endpoint == "static":
         return
+    if any(value >= 2**63 for value in (request.view_args or {}).values()):
+        abort(404, "记录不存在")
     if request.method == "POST":
         token = session.get("csrf")
         if not token or request.form.get("csrf") != token:
@@ -67,6 +76,12 @@ def prepare():
             abort(401, "请先登录")
     session.setdefault("csrf", secrets.token_hex(24))
     g.conn = db.connect()
+    if request.method in ("GET", "HEAD"):
+        # 详情页的分布与短评来自多条查询，在同一个只读快照中渲染。
+        g.conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        g.conn.read_only = True
+    else:
+        g.conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
     g.uid = session.get("uid")
     g.me = one("SELECT id,nickname FROM members WHERE id=%s AND NOT is_seed", g.uid)
     if g.uid and not g.me:
@@ -146,7 +161,8 @@ def logout():
 
 
 CATALOG = """
-SELECT m.*,s.*,array(SELECT name FROM tags t JOIN movie_tags mt ON t.id=mt.tag_id
+SELECT m.*,s.*,round(s.mean, 2) AS display_mean,
+       array(SELECT name FROM tags t JOIN movie_tags mt ON t.id=mt.tag_id
                     WHERE mt.movie_id=m.id ORDER BY name) AS tags
 FROM movies m JOIN movie_stats s ON s.movie_id=m.id
 """
@@ -383,9 +399,7 @@ def delete_list(pid):
 @app.post("/lists/items")
 def edit_item():
     operation = action(default="add")
-    pid, mid = field("pid", 18), field("mid", 18)
-    if not (pid.isdecimal() and mid.isdecimal() and pid.isascii() and mid.isascii()):
-        abort(400, "编号无效")
+    pid, mid = positive_id("pid"), positive_id("mid")
     required(
         "SELECT id FROM playlists WHERE id=%s AND user_id=%s FOR UPDATE", pid, g.uid
     )

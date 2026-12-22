@@ -127,6 +127,18 @@ def seed(conn, movies=None):
 
 
 def migrate(conn):
+    # 旧库缺表时禁止 search_path 回落到其他 schema 的同名表。
+    missing = conn.execute("""
+        SELECT name FROM unnest(ARRAY[
+            'members','movies','tags','movie_tags','marks','reviews','likes',
+            'follows','playlists','playlist_items','movie_stats'
+        ]) AS required(name)
+        WHERE to_regclass(format('%I.%I', current_schema(), name)) IS NULL
+    """).fetchall()
+    if missing:
+        raise ValueError(
+            "当前 schema 缺少对象：" + ", ".join(r["name"] for r in missing)
+        )
     for path in sorted((ROOT / "migrations").glob("*.sql")):
         conn.execute(path.read_text(encoding="utf-8-sig"))
 

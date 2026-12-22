@@ -1,7 +1,10 @@
 """Integration tests against real PostgreSQL. No mocks of SQL or HTTP handlers."""
 
+import hashlib
 import json
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
 from unittest.mock import patch
@@ -23,6 +26,114 @@ def check(step, actual, expected):
         raise AssertionError(f"{step}: {actual!r} != {expected!r}")
     checks.append((step, expected, actual))
     print("PASS", step, actual)
+
+
+def check_sources(movies):
+    def digest(name):
+        raw = (db.ROOT / "data" / name).read_bytes().replace(b"\r\n", b"\n")
+        return hashlib.sha256(raw).hexdigest()
+
+    top = json.loads((db.ROOT / "data/top250.json").read_bytes())
+    audit = json.loads((db.ROOT / "data/crawl_audit.json").read_bytes())
+    fields = ("id", "url", "title", "year", "tags", "score")
+    actual = [{k: m[k] for k in fields} for m in movies]
+    check(
+        "榜单快照 12 个 ID 的地址、片名、年份、类型、评分逐字段核对",
+        sorted(actual, key=lambda m: m["id"])
+        == sorted(top["movies"], key=lambda m: m["id"]),
+        True,
+    )
+    check(
+        "按 LF 字节重算榜单快照与清洗结果的 SHA-256，逐一比对审计清单",
+        [
+            digest("top250.json") == audit["listing_sha256"],
+            digest("movies.json") == audit["output"]["sha256"],
+        ],
+        [True, True],
+    )
+
+
+def check_failed_upgrade(conn):
+    # 在旧库模拟原本能写入的全空白短评。内层保存点覆盖整次升级。
+    with conn.transaction(force_rollback=True):
+        conn.execute(
+            "UPDATE reviews SET body=E'\\t' WHERE id=(SELECT min(id) FROM reviews)"
+        )
+        try:
+            with conn.transaction():
+                db.migrate(conn)
+        except errors.CheckViolation as exc:
+            state = conn.execute("""SELECT
+                EXISTS (SELECT FROM reviews WHERE body=E'\\t') AS kept,
+                EXISTS (SELECT FROM pg_constraint WHERE conrelid='movies'::regclass
+                        AND conname='movies_source_id_match') AS upgraded""").fetchone()
+            check(
+                "旧库含纯制表符正文，003 失败后保留旧数据、回滚 002",
+                [exc.diag.constraint_name, state["kept"], state["upgraded"]],
+                ["reviews_body_text", True, False],
+            )
+        else:
+            raise AssertionError("旧库空白正文未被检测")
+
+
+def check_concurrent_likes(connect, rid, uid):
+    """确认原语句被第一会话阻塞，随后放锁让它继续执行。"""
+    clear = ("UPDATE reviews SET body=NULL WHERE id=%s", (rid,))
+    like = ("INSERT INTO likes VALUES (%s,%s)", (uid, rid))
+
+    def finish(conn, statement):
+        try:
+            conn.execute(*statement)
+            conn.commit()
+            return "提交"
+        except errors.CheckViolation as exc:
+            conn.rollback()
+            return exc.sqlstate
+
+    def race(first, second):
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            connect() as owner,
+            connect() as waiter,
+        ):
+            for conn in (owner, waiter):
+                conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                conn.execute("SET LOCAL statement_timeout='10s'")
+            owner.execute(*first)
+            pid = waiter.info.backend_pid
+            pending = pool.submit(finish, waiter, second)
+            deadline = time.monotonic() + 5
+            while not owner.execute(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s)) AS blocked", (pid,)
+            ).fetchone()["blocked"]:
+                if pending.done() or time.monotonic() > deadline:
+                    owner.rollback()
+                    raise AssertionError("未观察到第二会话被第一会话阻塞")
+                time.sleep(0.02)
+            owner.commit()
+            outcome = pending.result(timeout=10)
+            row = owner.execute(
+                """SELECT body, rating,
+                (SELECT count(*) FROM likes WHERE review_id=r.id) AS total
+                FROM reviews r WHERE id=%s""",
+                (rid,),
+            ).fetchone()
+            return [outcome, row["body"], row["rating"], row["total"]]
+
+    with connect() as c:
+        c.execute("UPDATE reviews SET body='并发验证' WHERE id=%s", (rid,))
+    check(
+        "先清空，原点赞语句等到放锁后拒绝，保留一星且零赞",
+        race(clear, like),
+        ["23514", None, 1, 0],
+    )
+    with connect() as c:
+        c.execute("UPDATE reviews SET body='复原正文' WHERE id=%s", (rid,))
+    check(
+        "先点赞，原清空语句等到放锁后提交，保留一星且零赞",
+        race(like, clear),
+        ["提交", None, 1, 0],
+    )
 
 
 def suite(connect):
@@ -77,6 +188,7 @@ def suite(connect):
         )
 
     source = json.loads((db.ROOT / "data/movies.json").read_text(encoding="utf-8-sig"))
+    check_sources(source)
     with connect() as c:
         c.execute((db.ROOT / "schema.sql").read_text(encoding="utf-8-sig"))
         db.seed(c)
@@ -86,8 +198,13 @@ def suite(connect):
         c.execute("DROP TRIGGER reviews_prune_likes ON reviews")
         c.execute("ALTER TABLE movies DROP CONSTRAINT movies_source_id_match")
         c.execute(
+            "ALTER TABLE reviews DROP CONSTRAINT reviews_body_text, ADD CONSTRAINT reviews_body_check CHECK (btrim(body)<>'')"
+        )
+        c.execute("ALTER TABLE members DROP CONSTRAINT members_seed_prefix")
+        c.execute(
             "CREATE INDEX reviews_user_recent ON reviews(user_id,updated_at DESC)"
         )
+        check_failed_upgrade(c)
         db.migrate(c)
         check(
             "旧库升级补齐两个触发器与来源 URL 约束",
@@ -276,6 +393,26 @@ def suite(connect):
         sorted(m["title"] for m in source if "剧情" in m["tags"]),
     )
     check("访客访问详情并统计样本评价", html(a, movie).count("样本短评"), 2)
+    with app.test_request_context(movie):
+        app.preprocess_request()
+        with connect() as c:
+            c.execute(
+                "UPDATE reviews SET rating=1 WHERE movie_id=%s AND rating=5", (MID,)
+            )
+        original = app.dispatch_request()
+    fresh = html(a, movie)
+    check(
+        "详情请求已开始，另一事务把五星改为一星，本次仍显示旧分与五星，刷新后同时更新",
+        [
+            "★ 4.50" in original,
+            "★★★★★" in original,
+            "★ 2.50" in fresh,
+            "★★★★★" in fresh,
+        ],
+        [True, True, True, False],
+    )
+    with connect() as c:
+        c.execute("UPDATE reviews SET rating=5 WHERE movie_id=%s AND rating=1", (MID,))
     check(
         "无令牌及未登录提交",
         [a.post(movie + "/mark").status_code, post(a, movie + "/mark", status="想看")],
@@ -389,6 +526,13 @@ def suite(connect):
         f"INSERT INTO reviews(user_id,movie_id,rating) VALUES ({aid},{MID},4)", "23505"
     )
     rejected(f"UPDATE reviews SET rating=0 WHERE id={rid}", "23514")
+    rejected(f"UPDATE reviews SET body=E'\\t\\n　' WHERE id={rid}", "23514")
+    rejected(
+        "INSERT INTO members(username,nickname,password_hash) VALUES ('seed_new','样本冒名','x')",
+        "23514",
+    )
+    rejected("UPDATE movies SET title='　' WHERE id=1292052", "23514")
+    rejected("INSERT INTO tags(name) VALUES (E'\\r\\n')", "23514")
     rejected(f"INSERT INTO likes VALUES ({bid},{rid})", "23505")
     rejected(f"INSERT INTO follows VALUES ({bid},{aid})", "23505")
     rejected(f"INSERT INTO follows VALUES ({bid},{bid})", "23514")
@@ -494,6 +638,7 @@ def suite(connect):
         [scalar("SELECT count(*) FROM likes"), post(b, like, action="add")],
         [0, 400],
     )
+    check_concurrent_likes(connect, rid, bid)
     post(a, review, body="只写文字")
     stats("撤回星级但保留文字", 4.5, 2, [0, 0, 0, 1, 1])
     post(a, review, rating="2", body="告别")
@@ -560,6 +705,27 @@ def suite(connect):
         ],
         [400, "关于希望"],
     )
+    max_id = 2**63 - 1
+    with connect() as c:
+        c.execute(
+            """INSERT INTO movies VALUES
+            (%s,'编号边界',2020,'导演','简介',8.5,%s)""",
+            (max_id, f"https://movie.douban.com/subject/{max_id}/"),
+        )
+    check(
+        "片单可加入和移除 bigint 上界电影，拒绝越界、零和非数字编号",
+        [
+            post(a, item, pid=pid, mid=max_id),
+            post(a, item, pid=pid, mid=max_id, action="remove"),
+            post(a, item, pid=pid, mid=max_id + 1),
+            post(a, item, pid=0, mid=MID),
+            post(a, item, pid=pid, mid="1a"),
+            a.get(f"/movie/{max_id + 1}").status_code,
+        ],
+        [303, 303, 400, 400, 400, 404],
+    )
+    with connect() as c:
+        c.execute("DELETE FROM movies WHERE id=%s", (max_id,))
     check(
         "所有者移除作品并删除片单，核验级联",
         [
@@ -576,6 +742,58 @@ def suite(connect):
     with connect() as c:
         c.execute("DELETE FROM reviews WHERE movie_id=%s", (MID,))
     stats("无票时接口 mean 原值为 null、票数和五档计数全为零", None, 0, [0] * 5)
+    with connect() as c:
+        text_id = c.execute(
+            """INSERT INTO reviews(user_id,movie_id,body)
+            VALUES (%s,%s,'只有短评') RETURNING id""",
+            (aid, MID),
+        ).fetchone()["id"]
+        c.execute(
+            "INSERT INTO likes VALUES (%s,%s),(%s,%s)", (bid, text_id, cid, text_id)
+        )
+    stats("只有一条纯文字短评及两赞，仍无票", None, 0, [0] * 5)
+    detail = BeautifulSoup(html(a, movie), "html.parser")
+    check(
+        "零票作品排榜末，详情显示暂无、五档零票，纯文字与两赞可见",
+        [
+            titles("/ranking")[-1],
+            detail.select_one("section h2 strong").get_text(),
+            [bar["value"] for bar in detail.select("progress")],
+            "只有短评" in detail.get_text(),
+            "有用 · 2" in detail.get_text(),
+        ],
+        ["肖申克的救赎", "★ 暂无", ["0"] * 5, True, True],
+    )
+    with connect() as c:
+        c.execute(
+            """WITH voters AS (
+            INSERT INTO members(username,nickname,password_hash)
+            SELECT 'voter_'||i, '影迷'||i, 'test-only-hash' FROM generate_series(1,8) AS i
+            RETURNING id,username)
+            INSERT INTO reviews(user_id,movie_id,rating,body)
+            SELECT id,%s,CASE WHEN username='voter_1' THEN 5 ELSE 4 END,'边界样例' FROM voters""",
+            (MID,),
+        )
+        rated_id = c.execute(
+            "SELECT id FROM reviews WHERE movie_id=%s AND rating=5", (MID,)
+        ).fetchone()["id"]
+        c.execute(
+            "INSERT INTO likes VALUES (%s,%s),(%s,%s)", (bid, rated_id, cid, rated_id)
+        )
+    stats(
+        "两个标签、多赞和纯文字共存，7 个四星与 1 个五星仍是 8 票",
+        4.125,
+        8,
+        [0, 0, 0, 7, 1],
+    )
+    check(
+        "33÷8 的展示值按 PostgreSQL 四舍五入，详情、列表和榜单一致",
+        [
+            "★ 4.13" in html(a, path)
+            for path in (movie, "/?q=肖申克", "/ranking?q=肖申克")
+        ],
+        [True] * 3,
+    )
 
 
 def ranked(connect):
@@ -620,7 +838,7 @@ def main():
             "",
             "评分结果依次记录接口均分、人数和从一星到五星的人数数组。有数值时均分比较保留四位小数，JSON null 直接解析为 None，不根据票数替换均分。原第 44 项存在测试盲点，本轮修正并复测。涉及电影的写操作默认使用 1292052。alice 昵称小雨，bob 昵称小满，测试口令均为 `test-only-2026`。直接 SQL 使用本次运行分配的 ID。",
             "",
-            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝，55P03 表示第二会话达到锁等待超时。本次新增两种交错写入、整批导入预校验和事务回滚测试。",
+            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝，55P03 表示第二会话达到锁等待超时。另用 pg_blocking_pids 确认阻塞关系后提交持锁事务，让原等待语句继续，逐项验证返回值、正文、星级与赞数。末段用例在隔离区生成边界样本。",
             "",
             "| # | 步骤及输入 | 预期 | 实际 | 结果 |",
             "|---|---|---|---|---|",
