@@ -119,7 +119,7 @@ def invalid(error):
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
-    if request.method == "GET":
+    if request.method != "POST":
         return render_template("account.html", registering=True)
     user = field("username", 32).lower()
     nick = field("nickname", 40)
@@ -139,7 +139,7 @@ def register():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if request.method == "GET":
+    if request.method != "POST":
         return render_template("account.html", registering=False)
     member = one(
         "SELECT id,password_hash FROM members WHERE username=%s AND NOT is_seed",
@@ -253,30 +253,91 @@ def mark(mid):
     return done("movie", mid=mid)
 
 
+def expected_review():
+    """new 仅允许新建，已有评价必须同时匹配原行和版本。"""
+    values = request.form.getlist("expected")
+    if values == ["new"]:
+        return None
+    if len(values) == 1 and re.fullmatch(
+        r"[1-9][0-9]{0,18}:[1-9][0-9]{0,18}", values[0]
+    ):
+        rid, revision = map(int, values[0].split(":"))
+        if max(rid, revision) < 2**63:
+            return rid, revision
+    abort(400, "评价版本缺失或无效，请重新打开影片页面")
+
+
+def review_conflict(current, draft=None):
+    # 不持锁等待人确认。下一次提交还要重新核对屏幕上显示的版本。
+    return (
+        render_template("review_conflict.html", current=current, draft=draft),
+        409,
+        {"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/movie/<int:mid>/review")
 def review(mid):
-    rating = field("rating", 1, True)
-    body = field("body", 500, True)
-    if (rating and rating not in "12345") or not (body or rating):
+    value = field("rating", 1, True)
+    body = field("body", 500, True) or None
+    if (value and value not in "12345") or not (body or value):
         abort(400, "请选择 1 至 5 星或输入短评")
-    query(
-        """INSERT INTO reviews(user_id,movie_id,rating,body) VALUES (%s,%s,%s,%s)
-                 ON CONFLICT(user_id,movie_id) DO UPDATE
-                 SET rating=excluded.rating,body=excluded.body,updated_at=now()""",
-        g.uid,
-        mid,
-        int(rating) if rating else None,
-        body or None,
-    )
-    # 清空正文触发数据库 reviews_prune_likes，在同一事务移除获赞记录。
+    rating = int(value) if value else None
+    expected = expected_review()
+    if expected is None:
+        row = one(
+            """INSERT INTO reviews(user_id,movie_id,rating,body) VALUES (%s,%s,%s,%s)
+               ON CONFLICT(user_id,movie_id) DO NOTHING RETURNING id""",
+            g.uid,
+            mid,
+            rating,
+            body,
+        )
+    else:
+        row = one(
+            """UPDATE reviews SET rating=%s,body=%s
+               WHERE user_id=%s AND movie_id=%s AND id=%s AND revision=%s
+               RETURNING id""",
+            rating,
+            body,
+            g.uid,
+            mid,
+            *expected,
+        )
+    if not row:
+        current = required(
+            """SELECT m.id AS movie_id,m.title,r.id,r.revision,r.rating,r.body
+               FROM movies m LEFT JOIN reviews r ON r.movie_id=m.id AND r.user_id=%s
+               WHERE m.id=%s""",
+            g.uid,
+            mid,
+        )
+        return review_conflict(current, {"rating": rating, "body": body})
     return done("movie", mid=mid)
 
 
 @app.post("/review/<int:rid>/delete")
 def delete_review(rid):
-    row = required(
-        "DELETE FROM reviews WHERE id=%s AND user_id=%s RETURNING movie_id", rid, g.uid
+    expected = expected_review()
+    if expected is None or expected[0] != rid:
+        abort(400, "待删除的评价与表单不一致，请刷新后重试")
+    row = one(
+        """DELETE FROM reviews WHERE id=%s AND user_id=%s AND revision=%s
+           RETURNING movie_id""",
+        rid,
+        g.uid,
+        expected[1],
     )
+    if not row:
+        # 原行不存在或无权管理时返回 404，不能把删除操作转到重发的新行上。
+        current = required(
+            """SELECT r.movie_id,m.title,r.id,r.revision,r.rating,r.body
+               FROM reviews r JOIN movies m ON m.id=r.movie_id
+               WHERE r.id=%s AND r.user_id=%s""",
+            rid,
+            g.uid,
+        )
+        return review_conflict(current)
     return done("movie", mid=row["movie_id"])
 
 

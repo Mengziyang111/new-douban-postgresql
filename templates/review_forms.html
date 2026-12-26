@@ -1,0 +1,24 @@
+{% from 'base.html' import csrf with context %}
+{% macro expected(item) -%}
+<input type="hidden" name="expected" value="{{ (item.id|string ~ ':' ~ item.revision|string) if item.id else 'new' }}">
+{%- endmacro %}
+
+{% macro editor(mid, original, draft, label) %}
+<form method="post" action="{{url_for('review',mid=mid)}}" class="stack review-editor">
+  {{ csrf() }}{{ expected(original) }}
+  <label>我的评分
+    <select name="rating"><option value="">不评分</option>
+    {% for n in range(5,0,-1) %}<option value="{{n}}" {{'selected' if draft.rating==n}}>{{n}} 星</option>{% endfor %}
+    </select>
+  </label>
+  <textarea aria-label="我的短评" name="body" maxlength="500" placeholder="写下观影感受，可只写短评或只打星">{{draft.body or ''}}</textarea>
+  {% if original.body %}<small>清空短评并保存后，原有的赞也会移除。</small>{% endif %}
+  <button>{{label}}</button>
+</form>
+{% endmacro %}
+
+{% macro remove(item, label='删除我的评价') %}
+<form method="post" class="review-delete" action="{{url_for('delete_review',rid=item.id)}}">
+  {{ csrf() }}{{ expected(item) }}<button class="danger">{{label}}</button>
+</form>
+{% endmacro %}

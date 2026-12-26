@@ -14,6 +14,8 @@ from psycopg import IntegrityError, errors, sql
 
 import db
 from app import app
+from check_edits import check_edits, review_form
+from check_sources import check_pipeline
 
 checks = []
 MID = 1292052
@@ -136,6 +138,81 @@ def check_concurrent_likes(connect, rid, uid):
     )
 
 
+def check_snapshot_likes(connect, rid, voter):
+    """Outside callers may keep an older snapshot longer than one HTTP request."""
+    snapshot = """SELECT user_id, rating, body, revision, created_at, updated_at,
+                  (SELECT count(*) FROM likes l WHERE l.review_id=r.id) AS n
+                  FROM reviews r WHERE r.id=%s"""
+    clear = ("UPDATE reviews SET body=NULL WHERE id=%s", (rid,))
+    like = ("INSERT INTO likes VALUES (%s,%s)", (voter, rid))
+    change_author = ("UPDATE reviews SET user_id=%s WHERE id=%s", (voter, rid))
+
+    def read(conn):
+        return conn.execute(snapshot, (rid,)).fetchone()
+
+    def attempt(conn, stmt):
+        try:
+            conn.execute(*stmt)
+            conn.commit()
+            return "提交"
+        except (errors.SerializationFailure, errors.CheckViolation) as exc:
+            conn.rollback()
+            return exc.sqlstate
+
+    # Unlike a lock timeout, the original reader already has an older snapshot
+    # when the other transaction finishes. Each test uses two real connections.
+    for operation, stmt in (("清空正文", clear), ("把作者改成点赞者", change_author)):
+        with connect() as setup:
+            setup.execute("UPDATE reviews SET body='快照测试' WHERE id=%s", (rid,))
+        with connect() as old, connect() as fresh:
+            old.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            initial = read(old)
+            fresh.execute(*like)
+            fresh.commit()
+            outcome = attempt(old, stmt)
+            after = read(fresh)
+            check(
+                "旧快照先读，新事务点赞，再用旧快照"
+                + operation
+                + "；正文、作者、版本和时间不变",
+                [initial["n"], outcome, after == {**initial, "n": 1}],
+                [0, "40001", True],
+            )
+            fresh.execute(*stmt)
+            actual = read(fresh)
+            check(
+                "用新事务" + operation + "，移除无效赞，内容版本只增加一次",
+                [
+                    actual["n"],
+                    actual["revision"] - initial["revision"],
+                    actual["body"] is None
+                    if stmt == clear
+                    else actual["user_id"] == voter,
+                ],
+                [0, 1, True],
+            )
+            if stmt == change_author:
+                fresh.execute(
+                    "UPDATE reviews SET user_id=%s WHERE id=%s",
+                    (initial["user_id"], rid),
+                )
+    with connect() as old, connect() as fresh:
+        old.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        before = read(old)
+        fresh.execute(*clear)
+        fresh.commit()
+        check(
+            "旧快照见到正文，清空已提交。旧事务点赞冲突，重新开始后只打星的评价不能获赞",
+            [
+                bool(before["body"]),
+                attempt(old, like),
+                attempt(fresh, like),
+                read(fresh)["n"],
+            ],
+            [True, "40001", "23514", 0],
+        )
+
+
 def suite(connect):
     def read(stmt, *params):
         with connect() as c:
@@ -163,6 +240,9 @@ def suite(connect):
         raise AssertionError("expected concurrent row lock")
 
     def post(client, path, **values):
+        if path.endswith("/review") and "expected" not in values:
+            form = review_form(client.get(path.removesuffix("/review")))
+            values["expected"] = form["expected"]
         with client.session_transaction() as state:
             token = state["csrf"]
         return client.post(path, data=dict(csrf=token, **values)).status_code
@@ -189,10 +269,13 @@ def suite(connect):
 
     source = json.loads((db.ROOT / "data/movies.json").read_text(encoding="utf-8-sig"))
     check_sources(source)
+    check_pipeline(source, check)
     with connect() as c:
         c.execute((db.ROOT / "schema.sql").read_text(encoding="utf-8-sig"))
         db.seed(c)
         # 模拟已有评价的旧库，验证回填及重复迁移不会重置首发时间。
+        c.execute("DROP TRIGGER reviews_version ON reviews")
+        c.execute("ALTER TABLE reviews DROP COLUMN revision")
         c.execute("ALTER TABLE reviews DROP COLUMN created_at")
         c.execute("DROP TRIGGER likes_validate ON likes")
         c.execute("DROP TRIGGER reviews_prune_likes ON reviews")
@@ -206,6 +289,14 @@ def suite(connect):
         )
         check_failed_upgrade(c)
         db.migrate(c)
+        check(
+            "旧库补版本，24 条历史评价从第 1 版起计且安装版本触发器",
+            c.execute("""SELECT count(*) FILTER (WHERE revision=1) AS v1,
+                       EXISTS(SELECT FROM pg_trigger WHERE tgrelid='reviews'::regclass
+                              AND tgname='reviews_version' AND tgenabled='O') AS enabled
+                       FROM reviews""").fetchone(),
+            {"v1": 24, "enabled": True},
+        )
         check(
             "旧库升级补齐两个触发器与来源 URL 约束",
             c.execute("""SELECT
@@ -419,6 +510,14 @@ def suite(connect):
         [400, 401],
     )
     account = {"username": "alice", "password": "test-only-2026", "nickname": "小雨"}
+    check(
+        "HEAD /register 与 /login 按读取处理，只返回响应头",
+        [
+            (res.status_code, len(res.data))
+            for res in (a.head("/register"), a.head("/login"))
+        ],
+        [(200, 0), (200, 0)],
+    )
     html(b, "/register")
     check(
         "注册 alice、重复注册、注册 bob",
@@ -521,7 +620,8 @@ def suite(connect):
         [post(b, like, action=x) for x in ("remove", "add")],
         [303] * 2,
     )
-    check("拒绝他人删除评价", post(b, delete), 404)
+    owner_token = review_form(a.get(movie), delete=True)["expected"]
+    check("知道当前版本也不能删除他人评价", post(b, delete, expected=owner_token), 404)
     rejected(
         f"INSERT INTO reviews(user_id,movie_id,rating) VALUES ({aid},{MID},4)", "23505"
     )
@@ -602,7 +702,11 @@ def suite(connect):
         feed_bodies(),
         ["较新发表", "旧评价编辑后"],
     )
-    post(a, f"/review/{later_rid}/delete")
+    post(
+        a,
+        f"/review/{later_rid}/delete",
+        expected=review_form(a.get(f"/movie/{other}"), delete=True)["expected"],
+    )
     with connect() as c:
         cid = c.execute(
             "INSERT INTO members(username,nickname,password_hash) VALUES ('carol','第三位测试用户','test-only-hash') RETURNING id"
@@ -639,6 +743,7 @@ def suite(connect):
         [0, 400],
     )
     check_concurrent_likes(connect, rid, bid)
+    check_snapshot_likes(connect, rid, bid)
     post(a, review, body="只写文字")
     stats("撤回星级但保留文字", 4.5, 2, [0, 0, 0, 1, 1])
     post(a, review, rating="2", body="告别")
@@ -646,7 +751,9 @@ def suite(connect):
     check(
         "删除评价、级联删赞、保留标记、动态消失",
         [
-            post(a, delete),
+            post(
+                a, delete, expected=review_form(a.get(movie), delete=True)["expected"]
+            ),
             scalar("SELECT count(*) FROM likes"),
             "看过" in html(a, ua),
             "告别" in html(b, "/feed"),
@@ -736,6 +843,7 @@ def suite(connect):
         ],
         [303, 1, 303, 0],
     )
+    check_edits(connect, a, b, aid, bid, MID, check)
     check(
         "退出后查看动态", [post(a, "/logout"), a.get("/feed").status_code], [303, 401]
     )
@@ -838,7 +946,7 @@ def main():
             "",
             "评分结果依次记录接口均分、人数和从一星到五星的人数数组。有数值时均分比较保留四位小数，JSON null 直接解析为 None，不根据票数替换均分。原第 44 项存在测试盲点，本轮修正并复测。涉及电影的写操作默认使用 1292052。alice 昵称小雨，bob 昵称小满，测试口令均为 `test-only-2026`。直接 SQL 使用本次运行分配的 ID。",
             "",
-            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝，55P03 表示第二会话达到锁等待超时。另用 pg_blocking_pids 确认阻塞关系后提交持锁事务，让原等待语句继续，逐项验证返回值、正文、星级与赞数。末段用例在隔离区生成边界样本。",
+            "HTTP 303 表示写入后跳转，400 表示参数或约束错误，401 表示认证失败，404 表示目标不可用，409 表示唯一性或版本冲突。SQLSTATE 23505、23514、23503 分别表示唯一、检查、外键约束拒绝，55P03 表示锁等待超时，40001 表示旧快照写入失败、需要回滚后开启新事务。阻塞用例用 pg_blocking_pids 确认阻塞者后放锁。多页面测试从实际 HTML 表单读取版本和草稿，见 [check_edits.py](../check_edits.py)。另有 [离线解析与来源检查](../check_sources.py)。末段用例在隔离区生成边界样本。",
             "",
             "| # | 步骤及输入 | 预期 | 实际 | 结果 |",
             "|---|---|---|---|---|",

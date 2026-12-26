@@ -66,6 +66,15 @@ def run_pg(*command, allow_interrupt=True):
         raise KeyboardInterrupt
 
 
+def run_checks(write_reports):
+    root = Path(__file__).resolve().parent
+    options = ["--report"] if write_reports else []
+    for script in ("test_app.py", "verify_design.py"):
+        print(f"正在运行 {script}……", flush=True)
+        subprocess.run([sys.executable, script, *options], cwd=root, check=True)
+    print("全部检查通过。", flush=True)
+
+
 def run_demo(args):
     initdb, pg_ctl = postgres_tools(args.pg_bin)
     # libpq 的环境变量可改变连接行为；仅清理本进程继承的设置。
@@ -76,9 +85,6 @@ def run_demo(args):
 
     import psycopg
     from psycopg.conninfo import make_conninfo
-    from werkzeug.serving import make_server
-
-    import db
 
     password = secrets.token_hex(32)
     directory = Path(tempfile.mkdtemp(prefix="newdouban-demo-")).resolve()
@@ -97,7 +103,7 @@ def run_demo(args):
                 password_file,
                 "--auth=scram-sha-256",
                 "--encoding=UTF8",
-                "--locale=C",
+                f"--locale={args.locale}",
             )
         finally:
             password_file.unlink(missing_ok=True)
@@ -132,6 +138,14 @@ def run_demo(args):
                 raise RuntimeError("数据库与本次临时实例不一致，已取消初始化。")
             admin.execute("CREATE DATABASE newdouban")
         os.environ["DATABASE_URL"] = make_conninfo(**connection, dbname="newdouban")
+        if args.check:
+            run_checks(args.write_reports)
+            return
+
+        from werkzeug.serving import make_server
+
+        import db
+
         with db.connect() as conn:
             count = db.init(conn)
 
@@ -178,17 +192,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-bin", help="PostgreSQL bin 目录，默认根据 PATH 查找")
     parser.add_argument(
+        "--check", action="store_true", help="运行集成测试和数据库核验后退出"
+    )
+    parser.add_argument(
+        "--write-reports",
+        action="store_true",
+        help="检查通过时更新相应 Markdown 验证记录",
+    )
+    parser.add_argument("--locale", default="C", help="临时数据库的 locale，默认 C")
+    parser.add_argument(
         "--port", type=int, default=0, help="Web 端口，默认自动选择空闲端口"
     )
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port 必须为 0 至 65535，0 表示自动选择。")
+    if args.write_reports and not args.check:
+        parser.error("--write-reports 需要与 --check 一起使用。")
     try:
         run_demo(args)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(f"演示启动或关闭失败：{error}")
+        print(f"演示启动、运行或关闭失败：{error}", file=sys.stderr)
         return 1
     return 0
 

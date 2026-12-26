@@ -90,6 +90,7 @@ TABLES = {
             ("body", ""),
             ("created_at", ""),
             ("updated_at", ""),
+            ("revision", ""),
         ],
         "UK (user_id, movie_id)",
     ),

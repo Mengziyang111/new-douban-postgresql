@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% from 'review_forms.html' import editor, remove with context %}
 {% block title %}{{m.title}}{% endblock %}
 {% block content %}
 <div class="columns movie-layout">
@@ -7,11 +8,8 @@
 <p>{{m.summary}}</p><a href="{{m.source_url}}" rel="noreferrer">豆瓣资料 ↗　{{m.source_score}} / 10</a></div>
 <div class="review-list"><h2>评分与短评 <small>{{reviews|length}} 条</small></h2>
 {% if g.me %}<section>
-<form method="post" action="/movie/{{m.id}}/review" class="stack">{{csrf()}}
-<label>我的评分<select name="rating"><option value="">不评分</option>{% for n in range(5,0,-1) %}<option value="{{n}}" {{'selected' if mine.rating==n}}>{{n}} 星</option>{% endfor %}</select></label>
-<textarea aria-label="我的短评" name="body" maxlength="500" placeholder="写下观影感受，可只写短评或只打星">{{mine.body or ''}}</textarea>
-<button>{{'保存修改' if mine else '发表评价'}}</button></form>
-{% if mine %}<form method="post" action="/review/{{mine.id}}/delete">{{csrf()}}<button class="danger">删除我的评价</button></form>{% endif %}</section>
+{{ editor(m.id, mine, mine, '保存修改' if mine else '发表评价') }}
+{% if mine %}{{ remove(mine) }}{% endif %}</section>
 {% else %}<p><a href="/login">登录</a> 后可以标记、评分和点赞。</p>{% endif %}
 {{cards(reviews,true)}}</div>
 <aside>

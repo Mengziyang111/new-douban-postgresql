@@ -1,0 +1,6 @@
+# Keep PDFs and figures byte-identical across Git checkouts.
+*.pdf binary
+*.png binary
+
+# Hashes in the source audit use UTF-8/LF.
+data/*.json text eol=lf

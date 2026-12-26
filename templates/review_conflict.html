@@ -1,0 +1,34 @@
+{% extends 'base.html' %}
+{% from 'review_forms.html' import editor, remove with context %}
+{% block title %}核对我的评价{% endblock %}
+{% block content %}
+<div class="compare">
+  <a href="{{url_for('movie',mid=current.movie_id)}}">← 返回《{{current.title}}》</a>
+  <h1>评价已{{'变化' if current.id else '删除'}}，本次未{{'保存' if draft else '删除'}}</h1>
+  {% if draft %}
+  <p role="status">这份草稿来自旧页面。请核对下面的内容，必要时先修改草稿，再决定是否{{'保存' if current.id else '重新发表'}}。</p>
+  {% else %}
+  <p role="status">你打开页面后改过这条评价。请先核对最新内容，确认是否仍要删除。</p>
+  {% endif %}
+  <div class="columns">
+    <section class="latest"><h2>目前的评价</h2>
+      {% if current.id %}
+      <strong>{{(current.rating|string ~ ' 星') if current.rating else '未评分'}}</strong>
+      <small> · 第 {{current.revision}} 版</small>
+      <p class="text">{{current.body or '没有短评正文'}}</p>
+      {% else %}<p>目前没有这条评价。重新发表会创建新记录，原来的赞不会恢复。</p>{% endif %}
+    </section>
+    <section>
+      {% if draft %}
+      <h2>本次草稿</h2>
+      <p class="muted">提交会同时保存草稿里的星级和短评。草稿仅保留在此页面。</p>
+      {{ editor(current.movie_id, current, draft, '确认按草稿保存' if current.id else '确认重新发表') }}
+      {% else %}
+      <h2>删除前确认</h2><p>删除会移除这条评价和收到的赞，观影标记会保留。</p>
+      {{ remove(current, '确认删除这版评价') }}
+      {% endif %}
+    </section>
+  </div>
+  <a href="{{url_for('movie',mid=current.movie_id)}}">{{'保留当前评价' if current.id else '暂不发表'}}，返回电影详情</a>
+</div>
+{% endblock %}

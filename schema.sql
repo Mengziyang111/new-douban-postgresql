@@ -57,11 +57,32 @@ CREATE TABLE reviews (
     body varchar(500) CONSTRAINT reviews_body_text CHECK (has_text(body)),
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
+    revision bigint NOT NULL DEFAULT 1 CONSTRAINT reviews_revision_positive CHECK (revision > 0),
     UNIQUE (user_id, movie_id),
     CHECK (rating IS NOT NULL OR body IS NOT NULL)
 );
 CREATE INDEX reviews_movie_recent ON reviews(movie_id, updated_at DESC);
 CREATE INDEX reviews_user_published ON reviews(user_id, created_at DESC, id DESC);
+
+CREATE OR REPLACE FUNCTION version_review() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- 由数据库维护内容版本。禁止客户端把版本调回旧值。
+    IF NEW.revision IS DISTINCT FROM OLD.revision THEN
+        RAISE EXCEPTION '评价版本由数据库管理' USING ERRCODE = '23514';
+    END IF;
+    IF ROW(NEW.user_id, NEW.movie_id, NEW.rating, NEW.body)
+       IS DISTINCT FROM ROW(OLD.user_id, OLD.movie_id, OLD.rating, OLD.body) THEN
+        NEW.revision := OLD.revision + 1;
+        NEW.updated_at := clock_timestamp();
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE OR REPLACE TRIGGER reviews_version
+    BEFORE UPDATE ON reviews
+    FOR EACH ROW EXECUTE FUNCTION version_review();
+
 CREATE TABLE likes (
     user_id bigint REFERENCES members ON DELETE CASCADE,
     review_id bigint REFERENCES reviews ON DELETE CASCADE,
@@ -69,15 +90,15 @@ CREATE TABLE likes (
 );
 CREATE INDEX likes_review ON likes(review_id);
 
--- 同一评价行锁协调点赞与清空正文。跨表约束不能用普通 CHECK 表达。
+-- 让点赞与旧快照下的清空也发生写冲突。业务版本和更新时间均不改变。
 CREATE OR REPLACE FUNCTION validate_like() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     author_id bigint;
     comment_body text;
 BEGIN
-    EXECUTE format('SELECT user_id, body FROM %I.reviews WHERE id = $1 FOR UPDATE',
-                   TG_TABLE_SCHEMA)
+    EXECUTE format('UPDATE %I.reviews AS r SET revision = r.revision
+                    WHERE r.id = $1 RETURNING r.user_id, r.body', TG_TABLE_SCHEMA)
         INTO author_id, comment_body USING NEW.review_id;
     IF author_id IS NULL THEN
         RAISE EXCEPTION '被点赞评价不存在或尚未可见' USING ERRCODE = '23503';

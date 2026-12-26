@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from psycopg import sql
 
 import db
+from check_dictionary import check_dictionary
 
 
 def measure(conn, statement, params):
@@ -31,6 +32,65 @@ def measure(conn, statement, params):
     )
 
 
+def audit_ratings(conn):
+    """Cross-check every movie, then make sure plausible mistakes are detectable."""
+    statement = (db.ROOT / "audit_stats.sql").read_text(encoding="utf-8-sig")
+    if conn.execute(statement).fetchall():
+        raise AssertionError("样本电影的逐票重算与统计视图不一致")
+
+    # 本函数只在 run() 新建的独立 schema 中执行。退出子事务就还原样本。
+    with conn.transaction(force_rollback=True):
+        conn.execute("""
+            INSERT INTO movies(id,title,year,director,summary,source_score,source_url)
+            SELECT i, '核对样本 '||i, 2000, '测试导演', '临时核对', 0,
+                   'https://movie.douban.com/subject/'||i||'/'
+            FROM generate_series(800000001,800000004) AS g(i)
+        """)
+        conn.execute("""
+            WITH people AS (
+                SELECT id, row_number() OVER (ORDER BY id) AS n
+                FROM members WHERE is_seed
+            )
+            INSERT INTO reviews(user_id, movie_id, rating, body)
+            SELECT id, movie_id, rating, '仅供核验'
+            FROM people JOIN (VALUES
+                (1,800000002,NULL), (1,800000003,1), (2,800000003,5),
+                (1,800000004,4), (2,800000004,5), (3,800000004,5)
+            ) AS inputs(n, movie_id, rating) USING (n)
+        """)
+        if conn.execute(statement).fetchall():
+            raise AssertionError("空电影、纯文字、两档评分或循环小数的统计不一致")
+
+        # 仅在这一个查询中用同名 CTE 模拟坏结果，正式视图的定义始终不变。
+        # 片 3 的 1 星与 5 星各一票被错报为两个 3 星。人数、均分都没有变。
+        simulated = (
+            """
+            WITH movie_stats AS (
+                SELECT movie_id,
+                       CASE WHEN movie_id=800000001 THEN 0 ELSE mean END AS mean,
+                       CASE WHEN movie_id=800000002 THEN 1 ELSE votes END AS votes,
+                       CASE WHEN movie_id=800000003 THEN 0 ELSE s1 END AS s1, s2,
+                       CASE WHEN movie_id=800000003 THEN 2 ELSE s3 END AS s3, s4,
+                       CASE WHEN movie_id=800000003 THEN 0 ELSE s5 END AS s5
+                FROM movie_stats WHERE movie_id <> 800000004
+            )
+            SELECT movie_id FROM (
+        """
+            + statement.rstrip().removesuffix(";")
+            + ") AS mismatches ORDER BY movie_id"
+        )
+        found = [row["movie_id"] for row in conn.execute(simulated)]
+        if found != [800000001, 800000002, 800000003, 800000004]:
+            raise AssertionError(f"只读核对未准确识别四处错误，返回 {found}")
+    return (
+        "[独立核对 SQL](../audit_stats.sql)从原始评价按星级分组并加权重算。"
+        "12 部电影及 4 部临时样本与视图的差异均为 0 行。"
+        "另在单条查询中模拟零票均分为 0、纯文字误算一票、"
+        "将 1 星和 5 星各一票误报为两票 3 星、漏掉一部电影。"
+        f"共查出 {len(found)} 部异常电影，无误报。核对结束后撤销临时样本。"
+    )
+
+
 def run():
     schema = "design_" + uuid.uuid4().hex
     with db.connect() as conn:
@@ -49,6 +109,8 @@ def run():
             if actual_schema != schema:
                 raise RuntimeError("核验 schema 定位错误，已停止")
             db.init(conn)
+            dictionary_result = check_dictionary(conn, schema)
+            ratings_result = audit_ratings(conn)
             version = conn.execute("SHOW server_version").fetchone()["server_version"]
             locale = conn.execute(
                 "SELECT datcollate, datctype FROM pg_database WHERE datname=current_database()"
@@ -132,10 +194,16 @@ def run():
                 "",
                 "## 系统目录结果",
                 "",
+                dictionary_result,
+                "",
                 f"- 普通表与视图：{ {r['relkind']: r['count'] for r in relation_rows} }（r=表，v=视图）。",
                 f"- 约束：{ {r['contype']: r['count'] for r in constraints} }（p=主键，f=外键，u=唯一，c=检查）。",
                 "- 用户定义触发器：" + "、".join(r["tgname"] for r in triggers) + "。",
                 "- 实际索引：" + "、".join(r["indexname"] for r in indexes) + "。",
+                "",
+                "## 逐票核对与反例",
+                "",
+                ratings_result,
                 "",
                 "## EXPLAIN (ANALYZE, BUFFERS)",
                 "",

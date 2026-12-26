@@ -120,7 +120,9 @@ def seed(conn, movies=None):
             conn.execute(
                 """INSERT INTO reviews(user_id,movie_id,rating,body) VALUES (%s,%s,%s,%s)
                             ON CONFLICT(user_id,movie_id) DO UPDATE
-                            SET rating=excluded.rating,body=excluded.body""",
+                            SET rating=excluded.rating,body=excluded.body
+                            WHERE (reviews.rating,reviews.body)
+                                  IS DISTINCT FROM (excluded.rating,excluded.body)""",
                 (uid, mid, comment["stars"], comment["text"].strip()),
             )
     return len(movies)

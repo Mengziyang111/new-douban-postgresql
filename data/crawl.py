@@ -142,8 +142,15 @@ def clean(text):
 
 def parse(html):
     page = BeautifulSoup(html, "html.parser")
+
+    def required(selector):
+        element = page.select_one(selector)
+        if element is None:
+            raise ValueError(f"详情字段缺失：{selector}")
+        return element
+
     meta = json.loads(
-        page.select_one('script[type="application/ld+json"]').string, strict=False
+        required('script[type="application/ld+json"]').string, strict=False
     )
     mid = int(re.search(r"/subject/(\d+)", meta["url"])[1])
     directors = [clean(a.get_text()) for a in page.select('a[rel="v:directedBy"]')]
@@ -155,20 +162,20 @@ def parse(html):
         mark, body = row.select_one('[class*="allstar"]'), row.select_one(".short")
         if not mark or not body:
             continue
-        star = re.search(r"allstar([1-5])0", " ".join(mark["class"]))
+        star = re.search(r"(?:^| )allstar([1-5])0(?: |$)", " ".join(mark["class"]))
         text = clean(body.get_text())
         if star and text and not text.startswith("@20"):
             comments.append({"stars": int(star[1]), "text": text})
     return {
         "id": mid,
-        "title": clean(page.select_one('[property="v:itemreviewed"]').get_text()).split(
-            " "
-        )[0],
-        "year": int(re.search(r"\d{4}", page.select_one(".year").text)[0]),
+        "title": clean(required('[property="v:itemreviewed"]').get_text()).split(" ")[
+            0
+        ],
+        "year": int(re.search(r"\d{4}", required(".year").text)[0]),
         "director": " / ".join(directors),
         "tags": tags,
-        "summary": clean(page.select_one('[property="v:summary"]').get_text()),
-        "score": float(page.select_one(".rating_num").text),
+        "summary": clean(required('[property="v:summary"]').get_text()),
+        "score": float(required(".rating_num").text),
         "url": f"{HOST}/subject/{mid}/",
         "comments": comments,
     }
